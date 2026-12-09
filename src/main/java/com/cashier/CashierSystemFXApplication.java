@@ -749,14 +749,6 @@ public class CashierSystemFXApplication extends Application {
                 logger.error("停止 REST API 服务器时发生错误", e);
             }
 
-            // 关闭通知管理器
-            try {
-                com.cashier.notification.NotificationManager.getInstance().shutdown();
-                logger.info("通知管理器已关闭");
-            } catch (Exception e) {
-                logger.error("关闭通知管理器时发生错误", e);
-            }
-
             // 关闭 UI 优化器
             try {
                 com.cashier.util.UIOptimizer.shutdown();

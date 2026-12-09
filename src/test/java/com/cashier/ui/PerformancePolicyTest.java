@@ -482,17 +482,6 @@ class PerformancePolicyTest {
     }
 
     @Test
-    @DisplayName("通知队列必须支持跨线程生产消费")
-    void notificationQueueIsThreadSafe() throws Exception {
-        String notificationManager = Files.readString(Path.of(
-            "src/main/java/com/cashier/notification/NotificationManager.java"
-        ));
-
-        assertTrue(notificationManager.contains("new ConcurrentLinkedQueue<>()"));
-        assertFalse(notificationManager.contains("new LinkedList<>()"));
-    }
-
-    @Test
     @DisplayName("桌面 UI 退出必须走 JavaFX 生命周期清理")
     void desktopExitUsesJavaFxLifecycleCleanup() throws Exception {
         String app = Files.readString(Path.of(

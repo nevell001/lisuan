@@ -1,179 +1,32 @@
 package com.cashier.notification;
 
-import javafx.application.Platform;
 import org.slf4j.Logger;
 import com.cashier.util.LoggerFactoryUtil;
-import javafx.collections.FXCollections;
-import javafx.collections.ObservableList;
-
-import java.time.LocalDateTime;
-import java.util.*;
-import java.util.concurrent.*;
 
 /**
- * 消息通知管理器
- * 负责创建、分发和管理系统通知
+ * 消息通知管理器。
+ *
+ * <p>历史上这里有完整的"队列 + 后台调度 + 监听器 + 通知列表"管线，但通知列表从未有任何 UI
+ * 读取（监听器机制也已随 F12 清理删除），净效果只是把一条日志延迟 100ms——详见
+ * docs/TECH_DEBT.md 的 F12。现已直接落日志：通知的实际生产者只有库存预警
+ * （InventoryAlertService）。若日后要做通知中心 UI，从 git 历史可找回原管线再按需重建。</p>
  */
 public class NotificationManager {
     private static final Logger logger = LoggerFactoryUtil.getLogger(NotificationManager.class);
     private static NotificationManager instance;
-    
-    private final ObservableList<Notification> notifications = FXCollections.observableArrayList();
-    private final Queue<Notification> notificationQueue = new ConcurrentLinkedQueue<>();
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
-    
+
     private NotificationManager() {
-        startNotificationProcessor();
-        logger.info("通知管理器初始化完成");
     }
-    
+
     public static synchronized NotificationManager getInstance() {
         if (instance == null) {
             instance = new NotificationManager();
         }
         return instance;
     }
-    
-    /**
-     * 发送通知
-     */
-    public void sendNotification(NotificationType type, String title, String message) {
-        Notification notification = new Notification(
-            UUID.randomUUID().toString(),
-            type,
-            title,
-            message,
-            LocalDateTime.now(),
-            false
-        );
-        
-        notificationQueue.add(notification);
-        logger.info("通知已添加到队列: {} - {}", title, message);
-    }
-    
-    /**
-     * 添加通知（便捷方法，支持额外数据）
-     */
-    public void addNotification(Notification notification) {
-        notificationQueue.add(notification);
-        logger.info("通知已添加到队列: {} - {}", notification.title, notification.message);
-    }
-    
-    /**
-     * 发送延迟通知
-     */
-    public void sendDelayedNotification(NotificationType type, String title, String message, long delayMillis) {
-        scheduler.schedule(() -> {
-            try {
-                sendNotification(type, title, message);
-            } catch (Throwable t) {
-                logger.error("延迟通知发送失败（已兜住）", t);
-            }
-        }, delayMillis, TimeUnit.MILLISECONDS);
-    }
-    
-    /**
-     * 启动通知处理器
-     */
-    private void startNotificationProcessor() {
-        scheduler.scheduleAtFixedRate(() -> {
-            // TD-035：任务体必须兜住所有异常——按 ScheduledExecutorService 语义，
-            // 抛一次异常就会永久取消后续调度，通知会静默停摆
-            try {
-                Notification notification = notificationQueue.poll();
-                if (notification != null) {
-                    processNotification(notification);
-                }
-            } catch (Throwable t) {
-                logger.error("通知处理任务异常（已兜住，调度继续）", t);
-            }
-        }, 0, 100, TimeUnit.MILLISECONDS);
-    }
-    
-    /**
-     * 处理通知
-     */
-    private void processNotification(Notification notification) {
-        // 添加到通知列表
-        Platform.runLater(() -> {
-            notifications.add(0, notification);
-            // 保持最多100条通知
-            if (notifications.size() > 100) {
-                notifications.remove(notifications.size() - 1);
-            }
-        });
 
-        logger.info("通知已处理: {} - {}", notification.title, notification.message);
-    }
-    
-    /**
-     * 获取所有通知
-     */
-    public ObservableList<Notification> getNotifications() {
-        return notifications;
-    }
-    
-    /**
-     * 标记通知为已读
-     */
-    public void markAsRead(String notificationId) {
-        for (Notification notification : notifications) {
-            if (notification.id.equals(notificationId)) {
-                notification.read = true;
-                break;
-            }
-        }
-    }
-    
-    /**
-     * 标记所有通知为已读
-     */
-    public void markAllAsRead() {
-        for (Notification notification : notifications) {
-            notification.read = true;
-        }
-    }
-    
-    /**
-     * 删除通知
-     */
-    public void removeNotification(String notificationId) {
-        notifications.removeIf(n -> n.id.equals(notificationId));
-    }
-    
-    /**
-     * 清空所有通知
-     */
-    public void clearAll() {
-        notifications.clear();
-    }
-    
-    /**
-     * 获取未读通知数量
-     */
-    public int getUnreadCount() {
-        int count = 0;
-        for (Notification notification : notifications) {
-            if (!notification.read) {
-                count++;
-            }
-        }
-        return count;
-    }
-    
-    /**
-     * 关闭通知管理器
-     */
-    public void shutdown() {
-        scheduler.shutdown();
-        try {
-            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                scheduler.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            scheduler.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-        logger.info("通知管理器已关闭");
+    /** 记录一条系统通知（落应用日志；库存预警是当前唯一生产者）。 */
+    public void sendNotification(NotificationType type, String title, String message) {
+        logger.info("[通知][{}] {} - {}", type, title, message);
     }
 }

@@ -1989,12 +1989,13 @@ PUT /API/members/1    -> HTTP 404
   `CashierSystemFXApplication.loadMainScene()` 与 `NotificationManager.addListener/removeListener`
   **已清理（2026-12）**：删除 `loadMainScene()`（零调用方），并连带删除整套通知监听器机制
   （`addListener`/`removeListener`/`listeners` 字段/`processNotification` 的分发块/`NotificationListener`
-  接口——接口全仓库只有 NotificationManager 一个消费方）。**顺带发现（未删，待产品/后续决定）**：
-  `NotificationIntegration` 整类零引用（其内部 10 个 `addNotification` 调用全在死类里），
-  NotificationManager 的展示侧方法（`getNotifications`/`markAsRead`/`markAllAsRead`/`removeNotification`/
-  `clearAll`/`getUnreadCount`/`sendDelayedNotification`）也全无调用方——通知的实际生产者只有
-  `InventoryAlertService.sendNotification`，消费侧只有日志。若确认不做通知中心 UI，
-  NotificationManager 可整体大幅瘦身。
+  接口——接口全仓库只有 NotificationManager 一个消费方）。**通知模块已整体瘦身（2026-12，产品
+  确认不做通知中心 UI）**：删除零引用的 `NotificationIntegration` 整类与 `Notification` 模型，
+  NotificationManager 瘦身为"getInstance + sendNotification 落日志"（原"队列+2 线程调度+通知列表"
+  的净效果只是把一条日志延迟 100ms，通知列表从未有任何 UI 读取；唯一生产者是库存预警）；
+  启动清理处的 `shutdown()` 调用一并移除。配套门禁更新：`PerformancePolicyTest`
+  删除 `notificationQueueIsThreadSafe`（队列已不存在）、`BackgroundTaskPolicyTest`
+  的调度兜异常清单移除 NotificationManager。若日后要做通知中心 UI，原管线可从 git 历史找回。
 
 ### F14 库存预警页硬编码中文迁移（2026-10，已修）
 

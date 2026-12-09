@@ -66,8 +66,8 @@ class BackgroundTaskPolicyTest {
     @Test
     @DisplayName("定时任务体必须兜住异常（抛一次就被永久取消调度）")
     void scheduledTasksNeverThrow() throws IOException {
+        // NotificationManager 已于 2026-12 瘦身为纯日志（无调度任务），不再在此清单（F12）
         for (String relative : new String[]{
-            "com/cashier/notification/NotificationManager.java",
             "com/cashier/service/BackupService.java",
             "com/cashier/service/PaymentRefundReconcileService.java",
             "com/cashier/service/InventoryAlertService.java"}) {
