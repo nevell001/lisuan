@@ -1971,7 +1971,14 @@ PUT /API/members/1    -> HTTP 404
 - F12：`startBackgroundServices()` 里那个"延迟 3 秒启动库存预警/备份/API"的守护 `Timer` 任务体
   **只打一行日志**（服务实际在登录后启动），属误导性死代码，已删除；
   `CashierSystemFXApplication.loadMainScene()` 与 `NotificationManager.addListener/removeListener`
-  仍无生产调用方，登记为待清理。
+  **已清理（2026-12）**：删除 `loadMainScene()`（零调用方），并连带删除整套通知监听器机制
+  （`addListener`/`removeListener`/`listeners` 字段/`processNotification` 的分发块/`NotificationListener`
+  接口——接口全仓库只有 NotificationManager 一个消费方）。**顺带发现（未删，待产品/后续决定）**：
+  `NotificationIntegration` 整类零引用（其内部 10 个 `addNotification` 调用全在死类里），
+  NotificationManager 的展示侧方法（`getNotifications`/`markAsRead`/`markAllAsRead`/`removeNotification`/
+  `clearAll`/`getUnreadCount`/`sendDelayedNotification`）也全无调用方——通知的实际生产者只有
+  `InventoryAlertService.sendNotification`，消费侧只有日志。若确认不做通知中心 UI，
+  NotificationManager 可整体大幅瘦身。
 
 ### F14 库存预警页硬编码中文迁移（2026-10，已修）
 

@@ -21,7 +21,6 @@ public class NotificationManager {
     private final ObservableList<Notification> notifications = FXCollections.observableArrayList();
     private final Queue<Notification> notificationQueue = new ConcurrentLinkedQueue<>();
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
-    private final Map<NotificationType, List<NotificationListener>> listeners = new ConcurrentHashMap<>();
     
     private NotificationManager() {
         startNotificationProcessor();
@@ -33,23 +32,6 @@ public class NotificationManager {
             instance = new NotificationManager();
         }
         return instance;
-    }
-    
-    /**
-     * 添加通知监听器
-     */
-    public void addListener(NotificationType type, NotificationListener listener) {
-        listeners.computeIfAbsent(type, k -> new CopyOnWriteArrayList<>()).add(listener);
-    }
-    
-    /**
-     * 移除通知监听器
-     */
-    public void removeListener(NotificationType type, NotificationListener listener) {
-        List<NotificationListener> typeListeners = listeners.get(type);
-        if (typeListeners != null) {
-            typeListeners.remove(listener);
-        }
     }
     
     /**
@@ -120,19 +102,7 @@ public class NotificationManager {
                 notifications.remove(notifications.size() - 1);
             }
         });
-        
-        // 通知监听器
-        List<NotificationListener> typeListeners = listeners.get(notification.type);
-        if (typeListeners != null) {
-            for (NotificationListener listener : typeListeners) {
-                try {
-                    listener.onNotification(notification);
-                } catch (Exception e) {
-                    logger.error("通知监听器执行失败", e);
-                }
-            }
-        }
-        
+
         logger.info("通知已处理: {} - {}", notification.title, notification.message);
     }
     

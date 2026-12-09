@@ -555,35 +555,6 @@ public class CashierSystemFXApplication extends Application {
     }
 
     /**
-     * 加载主界面
-     */
-    private void loadMainScene() {
-        try {
-            FXMLLoader loader = FXMLUtils.loadFXMLLoader("/com/cashier/view/MainView.fxml");
-            Parent root = loader.load();
-
-            // 获取控制器并设置应用程序引用
-            MainController controller = loader.getController();
-            controller.setApplication(this);
-            currentController = controller; // 保存控制器引用
-
-            // 创建场景
-            Scene scene = new Scene(root, WINDOW_WIDTH, WINDOW_HEIGHT);
-
-            // 应用主题
-            String username = currentUser != null ? currentUser.username : "default";
-            String currentTheme = DataService.loadThemePreference(username);
-            applyTheme(scene, currentTheme);
-
-            // 设置场景
-            primaryStage.setScene(scene);
-
-        } catch (IOException e) {
-            logger.error("加载主界面失败", e);
-        }
-    }
-
-    /**
      * 配置主窗口
      */
     private void configurePrimaryStage() {
