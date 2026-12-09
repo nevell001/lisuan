@@ -492,7 +492,7 @@ public class PurchaseOrderController {
                 if (supplier == null) {
                     return "";
                 }
-                return String.format("%s - %s (%s级)",
+                return I18nManager.getInstance().get("runtime.supplier_combo_label",
                     supplier.supplierCode,
                     supplier.name,
                     supplier.rank);

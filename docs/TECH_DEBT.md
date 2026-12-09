@@ -2054,11 +2054,11 @@ PUT /API/members/1    -> HTTP 404
 `purchaseOrderTotalLabelIsNotLocatedByHardcodedChinese`（禁止中文字面前缀匹配 + 要求登记引用）与
 `settingsVisibleTextIsLocalized`（税率校验 / 测试打印正文 / 文件选择器三处，含"不得回退成中文字面量"）。
 
-#### 剩余（下一批）
+#### 剩余（下一批） — **已清零（2026-12）**
 
 | 文件 | 残留（2026-10-08 复核） | 备注 |
 |---|---|---|
-| `PurchaseOrderController` | 489 `String.format("%s - %s (%s级)")`（供应商展示串） | 下拉/表格可见；`级` 是量词、值来源于数据，需单独的带参 key |
+| `PurchaseOrderController` | ~~489 `String.format("%s - %s (%s级)")`（供应商展示串）~~ **已修（2026-12）**：迁到带参 key `runtime.supplier_combo_label`（4 份语言包，en 为 `(Tier {2})`）；`MIGRATED_FILES` 内已知残留清零 |
 | 枚举**显示值**（TD-002 同款） | `PrinterDeviceType`/`PrinterDeviceStatus`/`PrintTaskType`/`PrintTaskStatus` 的中文枚举名进 API JSON（`deviceType`/`status`/`taskType`）与设置页测试打印；`PrintApiController` 自己的文案与测试打印正文 | **已由 TD-041 收口（2026-10）**：`deviceType` 现返稳定代码（如 `NETWORK`），中文显示名移到 `deviceTypeName` 并按请求语言渲染 |
 
 **下拉值口径的实测订正与处理（2026-10-08）**：上表原先列的
