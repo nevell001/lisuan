@@ -366,7 +366,9 @@ public class PurchaseApprovalController {
                         approval.approver,
                         approval.getActionDisplayName()));
                     if (approval.remark != null && !approval.remark.isEmpty()) {
-                        history.append("  意见: ").append(approval.remark).append("\n");
+                        history.append("  ")
+                            .append(I18nManager.getInstance().get("runtime.approval_history_opinion"))
+                            .append(": ").append(approval.remark).append("\n");
                     }
                 }
                 approvalHistoryArea.setText(history.toString());

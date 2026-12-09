@@ -1199,18 +1199,9 @@ public class PurchaseOrderController {
         if (searchText.isEmpty()) {
             filterOrders();
         } else {
-            String statusFilter = statusFilterCombo.getValue();
+            // 状态筛选下拉（statusFilterCombo）的值是稳定代码（all/pending/...），
+            // 旧版"按中文状态名过滤"的分支随 TD-040 迁移后永不可达，已删除（F14 门禁）
             List<PurchaseOrder> filtered = orders.values().stream()
-                .filter(order -> {
-                    if ("全部".equals(statusFilter)) return true;
-                    switch (statusFilter) {
-                        case "待审批": return "pending".equals(order.status);
-                        case "已审批": return "approved".equals(order.status);
-                        case "已拒绝": return "rejected".equals(order.status);
-                        case "已完成": return "completed".equals(order.status);
-                        default: return true;
-                    }
-                })
                 .filter(order -> order.orderNo.toLowerCase().contains(searchText) ||
                          order.supplierName.toLowerCase().contains(searchText))
                 .collect(Collectors.toList());

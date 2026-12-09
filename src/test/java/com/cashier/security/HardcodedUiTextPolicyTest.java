@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,13 +26,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>覆盖范围是逐步扩大的：下面 {@code MIGRATED_FILES} 里的文件都应保持"零硬编码可见文案"，
  * 新迁移一个文件就往列表里加一个。</p>
  *
- * <p><b>已知覆盖边界（2026-10 实测，务必知道）</b>：本门禁只看**可见调用点的实参里**的中文字面量
- * （含拼接/三元/续行，见 {@code collectUiCallLiterals}）。因此"中文在别处拼好、再作为变量/返回值
- * 传进来显示"的形状抓不到，实测两类都不变红：① 辅助方法返回（{@code formatDuration} 改回
- * {@code hours + "小时"}）；② 变量拼接后显示（{@code RechargeController.isInputValid} 的
- * {@code errorMessage += "充值金额不能为空！"} 与 {@code MainController.handleAbout} 的 about 正文）。
- * 这两类目前靠**逐文件定点锚点**兜（见下面 {@code inventoryAlert*} 两项），
- * 剩余未迁文件的实测清单登记在 {@code docs/TECH_DEBT.md} 的 TD-014/F14 附录。</p>
+ * <p><b>已知覆盖边界（2026-10 实测，务必知道）</b>：主规则只看**可见调用点的实参里**的中文字面量
+ * （含拼接/三元/续行，见 {@code collectUiCallLiterals}）。"中文在别处拼好、再作为变量/返回值
+ * 传进来显示"的形状主规则抓不到——**2026-12 起由整文件扫描规则补上**
+ * （{@link #migratedJavaFilesHaveNoRawCjkStringLiterals()}：除日志/审计与值白名单外，
+ * 迁移文件里禁止任何中文字面量）；"方法返回中文"（如 {@code getActionDisplayName()}）仍是盲区。
+ * 逐文件定点锚点保留作为回归钉子。</p>
  */
 @DisplayName("界面文案硬编码门禁")
 class HardcodedUiTextPolicyTest {
@@ -372,6 +372,12 @@ class HardcodedUiTextPolicyTest {
                 if (i < 0) {
                     return -1;
                 }
+            } else if (c == '/' && i + 1 < text.length() && text.charAt(i + 1) == '*') {
+                int end = text.indexOf("*/", i + 2);
+                if (end < 0) {
+                    return -1;
+                }
+                i = end + 1;
             } else if (c == '(') {
                 depth++;
             } else if (c == ')') {
@@ -406,6 +412,9 @@ class HardcodedUiTextPolicyTest {
             if (c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '/') {
                 int nl = code.indexOf('\n', i);
                 i = nl < 0 ? code.length() : nl;
+            } else if (c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '*') {
+                int end = code.indexOf("*/", i + 2);
+                i = end < 0 ? code.length() : end + 2;
             } else if (c == '"') {
                 int end = skipString(code, i);
                 literals.add(code.substring(i + 1, Math.max(i + 1, end)));
@@ -413,6 +422,199 @@ class HardcodedUiTextPolicyTest {
             }
         }
         return literals;
+    }
+
+    /** 带偏移的字符串字面量（F14 整文件扫描用：行号定位 + `get(` 首参判定）。 */
+    private record LiteralSpan(String content, int start) {
+    }
+
+    private static List<LiteralSpan> stringLiteralSpans(String code) {
+        List<LiteralSpan> spans = new ArrayList<>();
+        int i = 0;
+        while (i < code.length()) {
+            char c = code.charAt(i);
+            if (c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '/') {
+                int nl = code.indexOf('\n', i);
+                i = nl < 0 ? code.length() : nl;
+            } else if (c == '/' && i + 1 < code.length() && code.charAt(i + 1) == '*') {
+                int end = code.indexOf("*/", i + 2);
+                i = end < 0 ? code.length() : end + 2;
+            } else if (c == '"') {
+                int end = skipString(code, i);
+                spans.add(new LiteralSpan(code.substring(i + 1, Math.max(i + 1, end)), i));
+                i = Math.max(i + 1, end) + 1;
+            } else {
+                i++;
+            }
+        }
+        return spans;
+    }
+
+    /**
+     * 剥注释（等长空格回填、保留换行，行号不漂移）。
+     *
+     * <p>块注释识别必须在字符串分支**之后**做状态推进：字符串里可能含有 {@code fonts/*.ttc}
+     * 之类内容（CashierSystemFXApplication 实测），任何"先正则剥注释再扫"的顺序都会从字符串内
+     * 开始吞注释、吞掉真代码。这里用单遍状态机，{@code "} 先整段跳过，注释只在代码区识别。</p>
+     */
+    private static String stripComments(String source) {
+        List<int[]> commentSpans = new ArrayList<>();
+        int i = 0;
+        while (i < source.length()) {
+            char c = source.charAt(i);
+            if (c == '"') {
+                i = Math.max(i + 1, skipString(source, i)) + 1;
+            } else if (c == '/' && i + 1 < source.length() && source.charAt(i + 1) == '/') {
+                int nl = source.indexOf('\n', i);
+                int to = nl < 0 ? source.length() : nl;
+                commentSpans.add(new int[]{i, to});
+                i = to;
+            } else if (c == '/' && i + 1 < source.length() && source.charAt(i + 1) == '*') {
+                int end = source.indexOf("*/", i + 2);
+                int to = end < 0 ? source.length() : end + 2;
+                commentSpans.add(new int[]{i, to});
+                i = to;
+            } else {
+                i++;
+            }
+        }
+        StringBuilder sb = new StringBuilder(source);
+        for (int[] span : commentSpans) {
+            blank(sb, span[0], span[1]);
+        }
+        return sb.toString();
+    }
+
+    /** 把 [from, to) 置为空格（保留换行）。 */
+    private static void blank(StringBuilder sb, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (sb.charAt(i) != '\n') {
+                sb.setCharAt(i, ' ');
+            }
+        }
+    }
+
+    /** 日志调用头：整段实参豁免（项目以中文写日志/审计明细，不属界面契约）。 */
+    private static final Pattern LOGGER_CALL = Pattern.compile("\\blogger\\s*\\.\\s*\\w+\\s*\\(");
+
+    /** 审计调用头（全仓库均为 FQN 简名 {@code AuditService.success/failure(...)}）。 */
+    private static final Pattern AUDIT_CALL = Pattern.compile("\\bAuditService\\s*\\.\\s*\\w+\\s*\\(");
+
+    /** i18n 取值的首参（key 本身允许中文，如 {@code "快捷键.title"}）；收紧到 I18nManager 接收器，避免误豁免 Map.get。 */
+    private static final Pattern I18N_GET_KEY_ARG =
+        Pattern.compile("I18nManager\\s*\\.\\s*getInstance\\(\\)\\s*\\.\\s*get\\s*\\(\\s*$");
+
+    /** 把 head 匹配到的整段调用（平衡括号）置为空白，返回剥掉的段数。 */
+    private static int stripCallSpans(StringBuilder sb, Pattern head) {
+        String text = sb.toString();
+        Matcher m = head.matcher(text);
+        List<int[]> spans = new ArrayList<>();
+        while (m.find()) {
+            int open = m.end() - 1;
+            int end = matchingParen(text, open);
+            if (end >= 0) {
+                spans.add(new int[]{m.start(), end + 1});
+            }
+        }
+        for (int[] span : spans) {
+            blank(sb, span[0], span[1]);
+        }
+        return spans.size();
+    }
+
+    /**
+     * F14 根治的**值白名单**（文件 → 允许存在的中文字面量精确值，逐条带理由）。
+     *
+     * <p>这些是"数据值/逻辑键"，不是界面文案：改成 i18n 会破坏落库口径或匹配逻辑。
+     * 防腐测试 {@link #literalWhitelistEntriesAreStillPresent()} 保证每条仍被使用，
+     * 代码删掉后白名单必须同步收缩——过期条目会让防腐测试变红。</p>
+     */
+    private static final Map<String, List<String>> CJK_LITERAL_WHITELIST = Map.ofEntries(
+        Map.entry("src/main/java/com/cashier/CashierSystemFXApplication.java", List.of(
+            "狸算(LiSuan)收银系统",   // 品牌 APP_TITLE：标题栏/关于模板实参，不随语言变
+            "库存预警服务",           // startServiceQuietly 服务名，仅流入 logger
+            "自动备份服务",
+            "退款对账服务")),
+        Map.entry("src/main/java/com/cashier/controller/MainController.java", List.of(
+            "系统管理员",             // 匹配 users 表的用户名字段（数据值，非文案）
+            // 快捷键面板按 tab 标题查动作的兼容映射（:1588 注释自称兼容历史中文字面量）。
+            // 已知边界：tab 标题来自本地化的 Nav key，en 下这些中文 key 不命中——潜在缺陷，
+            // 登记 docs/TECH_DEBT.md F14，另行处理，本门禁只保证不新增同类字面量
+            "商品管理", "pos/结账", "结账", "交易记录", "会员管理",
+            "数据统计", "促销管理", "交班管理", "系统设置", "用户管理")),
+        Map.entry("src/main/java/com/cashier/controller/RechargeController.java", List.of(
+            // TD-002：规范中文落库值，显示层走 I18nUiUtils 的 StringConverter 本地化
+            "现金", "微信", "支付宝", "银行卡",
+            "系统")),                 // 默认操作员名，随充值记录落库
+        Map.entry("src/main/java/com/cashier/controller/TransactionController.java", List.of(
+            // TD-002/TD-040 模式：下拉/快捷选项的稳定值键，显示层经 configureComboBox 本地化
+            "全部", "今天", "昨天", "本周", "上周", "本月", "上月", "全部报表", "自定义")),
+        Map.entry("src/main/java/com/cashier/controller/PurchaseOrderController.java", List.of(
+            // 分类下拉哨兵值（无 converter，可见+匹配双重身份）；TD-040 同款残留，converter 待做
+            "全部分类")));
+
+    /**
+     * F14 根治（2026-12）：已迁移文件里**除白名单外不得出现中文字符串字面量**。
+     *
+     * <p>原规则只看"可见调用点实参"，"中文在别处拼好再显示"的形状抓不到（历史漏过 3+ 处）。
+     * 本规则整文件扫描：剥注释 → 剥 logger/AuditService 整段调用 → 枚举字面量 →
+     * i18n {@code get()} 首参（key）豁免 → 对照白名单。已知边界（照旧抓不到，登记
+     * TECH_DEBT F14）：由方法返回的中文（如 {@code getActionDisplayName()}）、FXML、
+     * 反射/资源文件里的中文。</p>
+     */
+    @Test
+    @DisplayName("已迁移文件除白名单外不得出现中文字符串字面量（整文件扫描）")
+    void migratedJavaFilesHaveNoRawCjkStringLiterals() throws Exception {
+        List<String> violations = new ArrayList<>();
+        int exemptedCallSpans = 0;
+        for (String file : MIGRATED_FILES) {
+            if (file.endsWith(".fxml")) {
+                continue; // FXML 由 fxmlVisibleTextUsesResourceKeys 单独守
+            }
+            String text = stripComments(Files.readString(Path.of(file)));
+            StringBuilder sb = new StringBuilder(text);
+            exemptedCallSpans += stripCallSpans(sb, LOGGER_CALL);
+            exemptedCallSpans += stripCallSpans(sb, AUDIT_CALL);
+            String stripped = sb.toString();
+            List<String> allowed = CJK_LITERAL_WHITELIST.getOrDefault(file, List.of());
+            for (LiteralSpan span : stringLiteralSpans(stripped)) {
+                if (!CJK.matcher(span.content()).find()) {
+                    continue;
+                }
+                // i18n get() 的首参是 key，key 本身允许含中文
+                int windowStart = Math.max(0, span.start() - 60);
+                if (I18N_GET_KEY_ARG.matcher(stripped.substring(windowStart, span.start())).find()) {
+                    continue;
+                }
+                if (!allowed.contains(span.content())) {
+                    int line = stripped.substring(0, span.start()).split("\n", -1).length;
+                    violations.add(file + ":" + line + "  →  \"" + span.content() + "\"");
+                }
+            }
+        }
+        assertTrue(exemptedCallSpans >= 150,
+            "只豁免了 " + exemptedCallSpans + " 段日志/审计调用（2026-12 实际 200+），识别规则可能失效（本门禁会空转）");
+        assertTrue(violations.isEmpty(),
+            "以下中文字面量既非日志/审计、也不在值白名单（CJK_LITERAL_WHITELIST）里：\n  "
+                + "新增可见文案请走 I18nManager.get(key)；新增落库值/逻辑键请登记白名单并写明理由：\n  "
+                + String.join("\n  ", violations));
+    }
+
+    @Test
+    @DisplayName("白名单每一条都必须仍被使用（过期即失败，防止白名单腐化）")
+    void literalWhitelistEntriesAreStillPresent() throws Exception {
+        List<String> stale = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : CJK_LITERAL_WHITELIST.entrySet()) {
+            String text = Files.readString(Path.of(entry.getKey()));
+            for (String value : entry.getValue()) {
+                if (!text.contains("\"" + value + "\"")) {
+                    stale.add(entry.getKey() + "  →  \"" + value + "\"");
+                }
+            }
+        }
+        assertTrue(stale.isEmpty(),
+            "白名单里有条目已不在源码中（代码删了白名单也要同步删）：\n  "
+                + String.join("\n  ", stale));
     }
 
     private static List<Path> mainJavaSources() throws IOException {

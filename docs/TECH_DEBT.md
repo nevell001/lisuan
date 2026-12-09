@@ -2069,11 +2069,21 @@ item 值保持稳定代码/规范中文（`statusFilterCombo` 直接用 `all/pen
 item 改稳定代码、`settings` 表落代码、`paperSize` 老显示串归一、
 `BackupService.intervalHoursForFrequency` 补代码分支（这一条必须配套，否则备份频率会静默失效）。
 
-**根治方案（仍未做）**：把门禁升级为"除白名单数据值外，迁移文件里不得出现中文字面量"。
-白名单约 40 条（落库规范值 现金/微信/简体中文/每天/全部…、品牌名 `APP_TITLE`、
-历史标签兼容表 `actions.put("商品管理", …)`、FXML 设计期占位等），每条要写明理由；
-该方案能覆盖上述**全部**形状（返回值、拼接、`Arrays.asList`、日志除外），但必须先把白名单核准确，
-否则会误报大量落库值。**当前仍靠逐文件定点锚点兜底。**
+**根治方案（已实施，2026-12）**：`HardcodedUiTextPolicyTest` 新增整文件扫描——13 个已迁移 .java
+文件（FXML 由独立规则守）剥注释（单遍状态机，块注释分支必须在字符串分支之后，否则
+`"fonts/*.ttc"` 这类内容会从字符串内吞注释——实测坑）→ 剥 `logger.*`/`AuditService.*` 整段调用
+（项目以中文写日志/审计明细）→ 枚举字符串字面量 → `I18nManager.getInstance().get()` 首参（key，
+如 `"快捷键.title"`）豁免 → 对照 `CJK_LITERAL_WHITELIST`（**30 条，按文件登记、每条带理由**：
+品牌 `APP_TITLE`、MainController 的 tab 标题兼容映射 10 条 + `"系统管理员"`、Recharge 落库规范值
+5 条、Transaction 下拉值键 9 条、PurchaseOrder `"全部分类"` 哨兵）。配套：①修掉全量盘点抓出的
+**最后 1 条真漏网**（`PurchaseApprovalController` 审批历史 `"  意见: "` 拼接 → 带参 key
+`runtime.approval_history_opinion`）；②删除 `PurchaseOrderController` 状态筛选的 5 条**可证明
+死分支**（下拉 :117 已是英文代码值，中文 case 永不可达，default 同真）；③白名单防腐测试
+`literalWhitelistEntriesAreStillPresent`（每条必须仍被使用，过期即红）；④防空转（豁免调用段数
+全局 ≥150）。**已知盲区（本规则也不覆盖，照旧登记）**：方法返回的中文（`getActionDisplayName()`
+等）、FXML、反射/资源文件；另登记两个潜在缺陷待另行处理：MainController tab 兼容映射在 en 下
+永不命中（tab 标题已本地化）、PurchaseOrderController `"全部分类"` 下拉无 converter（TD-040 同款，
+可见+匹配双重身份）。
 
 ## TD-040 设置页下拉/落库值把本地化显示串当数据（已修复，2026-10）
 
