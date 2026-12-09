@@ -68,15 +68,17 @@ class PerformancePolicyTest {
     }
 
     @Test
-    @DisplayName("统计页必须按日期范围查询交易")
+    @DisplayName("统计页必须按日期范围做 SQL 聚合（TD-029：区间物化已下推 SUM/GROUP BY）")
     void statisticsReportQueriesTransactionsByDateRange() throws Exception {
         String statisticsController = Files.readString(Path.of(
             "src/main/java/com/cashier/controller/StatisticsController.java"
         ));
 
-        assertTrue(statisticsController.contains("getTransactionDAO().findByDateRange("));
+        // 聚合下推后的有界取数入口（支付方式桶），不再把区间内每笔交易拉回内存
+        assertTrue(statisticsController.contains("revenueByMethodBetween("));
         assertTrue(statisticsController.contains("DateTimeFormats.STANDARD_DATE_TIME"));
         assertFalse(statisticsController.contains("getTransactionDAO().findAll()"));
+        assertFalse(statisticsController.contains("getTransactionDAO().findByDateRange("));
         assertFalse(statisticsController.contains("filterTransactionsByDate("));
     }
 
@@ -609,7 +611,9 @@ class PerformancePolicyTest {
 
         assertTrue(shiftController.contains("getTransactionDAO().getTotalRevenue("));
         assertTrue(shiftController.contains("getTransactionDAO().getTransactionCount("));
-        assertTrue(shiftController.contains("getTransactionDAO().findByDateRange("));
+        // TD-029 后交班结算走 SQL 聚合（净额分桶 + 原始笔数），不再拉本班次全部交易明细
+        assertTrue(shiftController.contains("getTransactionDAO().revenueByMethodBetween("));
+        assertTrue(shiftController.contains("getTransactionDAO().countAllBetween("));
         assertTrue(shiftController.contains("getShiftDAO().findRecent(SHIFT_HISTORY_LIMIT)"));
         assertFalse(shiftController.contains("ShiftDAO.findAll()"));
         assertFalse(shiftController.contains("getTransactionDAO().findAll()"));

@@ -368,8 +368,11 @@ class FxThreadDbPolicyTest {
 
         // 取数在 loadShiftTransactions（被后台方法调用），落库在同一后台任务里
         String loader = methodBody(shift, "private ShiftRevenueSource loadShiftTransactions(Shift activeShift)");
-        assertTrue(loader.contains("findByDateRange(start, end)"),
-            "本班次交易是无界查询（忙时上千笔），必须在后台取数方法里取——交班是每天都做的操作");
+        // TD-029 后交班取数是 SQL 聚合（净额分桶 + 原始笔数），但仍必须全部在后台方法里取
+        assertTrue(loader.contains("revenueByMethodBetween(start, end)"),
+            "本班次营收聚合必须在后台取数方法里取——交班是每天都做的操作，不得回 FX 线程");
+        assertTrue(loader.contains("countAllBetween(start, end)"),
+            "原始笔数（含 REFUNDED 的 closingTransactionCount 口径）同样要在后台取");
         assertTrue(loader.contains("findCompletedReturnsBetween(start, end)"),
             "同窗口的已完成退货也要一起在后台取（净额口径，不能回 FX 线程补查）");
         assertFalse(loader.contains("showError("),

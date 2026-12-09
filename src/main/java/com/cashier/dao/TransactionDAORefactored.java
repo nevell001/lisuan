@@ -470,6 +470,173 @@ public class TransactionDAORefactored extends BaseDAO {
         return daily;
     }
 
+    /**
+     * 区间内**按支付方式聚合**的有效销售（TD-029）：每行 `{code, method, count, amount, memberAmount}`。
+     *
+     * <p>统计页与交班只要"每桶多少钱"，此前却把区间内每笔交易连同明细 JOIN 出来在 Java 侧累加
+     * （统计页可跨任意区间，大数据量门店很容易把堆吃满）。这里直接在 SQL 里 SUM/GROUP BY，
+     * 返回行数 = 归一化后的支付方式数。</p>
+     *
+     * <p>同一方式的多种写法（「现金」/CASH）在 DAO 内按
+     * {@code I18nUiUtils.canonicalPaymentMethod} 合并成一行（与 {@link #getPaymentMethodStats()} 同一做法，
+     * 归一化逻辑在 Java 侧，避免在 SQL 里复刻 locale 相关的大小写折叠）；
+     * {@code code} 是归一化代码（CASH/WECHAT/...，无法识别时为原始写法），{@code method} 是展示用规范中文。</p>
+     *
+     * <p>会员金额要求 {@code member_phone <> ''}：历史数据存在空串手机号，Java 侧现口径不计会员销售额。
+     * 已整单退款（{@code status='REFUNDED'}）不计营业额（TD-003）。</p>
+     */
+    public List<Map<String, Object>> revenueByMethodBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT COALESCE(payment_method, '') AS method, COUNT(*) AS cnt, "
+            + "COALESCE(SUM(final_amount), 0) AS amount, "
+            + "COALESCE(SUM(CASE WHEN member_phone IS NOT NULL AND member_phone <> '' "
+            + "THEN final_amount ELSE 0 END), 0) AS member_amount "
+            + "FROM transactions WHERE timestamp BETWEEN ? AND ? "
+            + "AND COALESCE(status, 'NORMAL') <> 'REFUNDED' "
+            + "GROUP BY COALESCE(payment_method, '')";
+        // 同一支付方式的多种写法（「现金」/CASH/現金）合并成一行，否则一种方式出现多行（TD-002）
+        Map<String, Map<String, Object>> mergedByCanonical = new LinkedHashMap<>();
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, startDateTime);
+            pstmt.setString(2, endDateTime);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    String raw = rs.getString("method");
+                    String canonical = com.cashier.util.I18nUiUtils.canonicalPaymentMethod(raw);
+                    Map<String, Object> item = mergedByCanonical.get(canonical);
+                    if (item == null) {
+                        String label = com.cashier.util.I18nUiUtils.storedPaymentMethod(raw);
+                        item = new LinkedHashMap<>();
+                        item.put("code", canonical);
+                        item.put("method", label != null ? label : raw);
+                        item.put("count", 0);
+                        item.put("amount", BigDecimal.ZERO);
+                        item.put("memberAmount", BigDecimal.ZERO);
+                        mergedByCanonical.put(canonical, item);
+                    }
+                    item.put("count", ((Number) item.get("count")).intValue() + rs.getInt("cnt"));
+                    BigDecimal groupAmount = rs.getBigDecimal("amount");
+                    item.put("amount", ((BigDecimal) item.get("amount"))
+                        .add(groupAmount != null ? groupAmount : BigDecimal.ZERO));
+                    BigDecimal groupMember = rs.getBigDecimal("member_amount");
+                    item.put("memberAmount", ((BigDecimal) item.get("memberAmount"))
+                        .add(groupMember != null ? groupMember : BigDecimal.ZERO));
+                }
+            }
+        }
+        List<Map<String, Object>> rows = new ArrayList<>(mergedByCanonical.values());
+        rows.sort((a, b) -> ((BigDecimal) b.get("amount")).compareTo((BigDecimal) a.get("amount")));
+        return rows;
+    }
+
+    /**
+     * 区间内的**原始交易笔数**（TD-029）：不做任何状态过滤。
+     *
+     * <p>交班的 {@code closingTransactionCount} 口径是"本班次落了多少笔交易"，含已整单退款（REFUNDED）
+     * 的原始行数——与 {@link #getTransactionCount(String, String)}（净额口径）刻意不同，勿混用。</p>
+     */
+    public int countAllBetween(String startDateTime, String endDateTime) throws SQLException {
+        Number count = (Number) queryScalar(
+            "SELECT COUNT(*) FROM transactions WHERE timestamp BETWEEN ? AND ?",
+            startDateTime, endDateTime);
+        return count != null ? count.intValue() : 0;
+    }
+
+    /**
+     * 区间内**按商品聚合**的有效销量与销售额（TD-029）：统计页商品榜的 SQL 版。
+     *
+     * <p>口径与原内存聚合逐位一致：按明细里落库的 {@code product_name} 分组（统计页不看改名后的当前名）；
+     * 金额是 {@code price * quantity}（单价×数量），**不是** subtotal——统计页原实现就是两者相乘。</p>
+     */
+    public List<Map<String, Object>> productSalesBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT ti.product_name AS name, COALESCE(SUM(ti.quantity), 0) AS quantity, "
+            + "COALESCE(SUM(ti.price * ti.quantity), 0) AS amount "
+            + "FROM transaction_items ti "
+            + "JOIN transactions t ON ti.transaction_id = t.transaction_id "
+            + "WHERE ti.product_name IS NOT NULL "
+            + "AND t.timestamp BETWEEN ? AND ? "
+            + "AND COALESCE(t.status, 'NORMAL') <> 'REFUNDED' "
+            + "GROUP BY ti.product_name ORDER BY quantity DESC";
+        return executeSalesRowsQuery(sql, startDateTime, endDateTime, "name", "quantity", "amount");
+    }
+
+    /**
+     * 区间内**按商品分类聚合**的有效销量与销售额（TD-029）：统计页分类表的 SQL 版。
+     *
+     * <p>分类来自 {@code products.category}（LEFT JOIN，明细没有商品 ID 或商品已删时为 NULL），
+     * NULL 原样返回——"未分类"的 i18n 文案映射留在控制器，DAO 不掺语言。</p>
+     */
+    public List<Map<String, Object>> categorySalesBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT p.category AS category, COALESCE(SUM(ti.quantity), 0) AS quantity, "
+            + "COALESCE(SUM(ti.price * ti.quantity), 0) AS amount "
+            + "FROM transaction_items ti "
+            + "JOIN transactions t ON ti.transaction_id = t.transaction_id "
+            + "LEFT JOIN products p ON p.id = ti.product_id "
+            + "WHERE ti.product_name IS NOT NULL "
+            + "AND t.timestamp BETWEEN ? AND ? "
+            + "AND COALESCE(t.status, 'NORMAL') <> 'REFUNDED' "
+            + "GROUP BY p.category ORDER BY amount DESC";
+        return executeSalesRowsQuery(sql, startDateTime, endDateTime, "category", "quantity", "amount");
+    }
+
+    /**
+     * 区间内**按小时聚合**的有效销售（TD-029）：统计页时段表的 SQL 版，每行 `{hour_key, 笔数, 金额}`。
+     *
+     * <p>{@code hour_key} 是 {@code LEFT(timestamp, 13)}（"yyyy-MM-dd HH"），调用方截末两位转小时；
+     * 格式损坏的时间戳会得到无法解析的键，由调用方按"解析失败跳过"处理——与原内存聚合的
+     * parse-fail-skip 等价。LEFT(...) 与 {@link #summarizeDailyBetween(String, String)} 同一模式，
+     * MySQL 与 H2 行为一致。</p>
+     */
+    public List<Map<String, Object>> hourlySalesBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT LEFT(timestamp, 13) AS hour_key, COUNT(*) AS cnt, "
+            + "COALESCE(SUM(final_amount), 0) AS amount "
+            + "FROM transactions WHERE timestamp BETWEEN ? AND ? "
+            + "AND COALESCE(status, 'NORMAL') <> 'REFUNDED' "
+            + "GROUP BY LEFT(timestamp, 13) ORDER BY hour_key";
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, startDateTime);
+            pstmt.setString(2, endDateTime);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("hourKey", rs.getString("hour_key"));
+                    row.put("count", rs.getInt("cnt"));
+                    row.put("amount", rs.getBigDecimal("amount"));
+                    rows.add(row);
+                }
+            }
+        }
+        return rows;
+    }
+
+    /** 商品/分类聚合共用的行装配（键名不同，结构一致）。 */
+    private List<Map<String, Object>> executeSalesRowsQuery(String sql, String startDateTime, String endDateTime,
+                                                            String labelKey, String quantityKey, String amountKey)
+            throws SQLException {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, startDateTime);
+            pstmt.setString(2, endDateTime);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put(labelKey, rs.getString(labelKey));
+                    row.put(quantityKey, rs.getInt(quantityKey));
+                    row.put(amountKey, rs.getBigDecimal(amountKey));
+                    rows.add(row);
+                }
+            }
+        }
+        return rows;
+    }
+
     /** 原交易每**行**的销售数量（行 id → 数量），供 F10-c 的行级可退量校验。 */
     public Map<Integer, Integer> findItemQuantitiesByLineWithConnection(Connection conn, String transactionId)
             throws SQLException {

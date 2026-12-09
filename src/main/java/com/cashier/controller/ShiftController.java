@@ -5,7 +5,6 @@ import com.cashier.i18n.I18nKeys;
 import com.cashier.dao.DAOFactory;
 import com.cashier.i18n.I18nManager;
 import com.cashier.model.Shift;
-import com.cashier.model.Transaction;
 import com.cashier.service.TransactionService;
 import com.cashier.util.CurrencyUtil;
 import com.cashier.util.DateTimeFormats;
@@ -741,7 +740,7 @@ public class ShiftController {
         ShiftRevenueStats stats = categorizeShiftRevenue(source);
 
         BigDecimal closingRevenue = activeShift.getOpeningRevenue().add(stats.totalRevenue);
-        int closingTransactionCount = activeShift.openingTransactionCount + source.transactions().size();
+        int closingTransactionCount = activeShift.openingTransactionCount + source.totalCount();
         activeShift.endShift(closingRevenue, closingTransactionCount, stats.cashRevenue, stats.wechatRevenue,
             stats.alipayRevenue, stats.cardRevenue);
 
@@ -783,21 +782,27 @@ public class ShiftController {
     private record ShiftEndOutcome(Shift shift, ShiftRevenueStats stats) {
     }
 
-    /** 班次取数结果：交易明细 + 该窗口内已完成的退货金额（按退款方式归一化，净额口径 TD-003） */
-    private record ShiftRevenueSource(List<Transaction> transactions,
+    /**
+     * 班次取数结果（TD-029）：SQL 聚合好的分桶行 + 原始笔数 + 该窗口内已完成的退货金额
+     * （按退款方式归一化，净额口径 TD-003）。不再把本班次每笔交易连同明细拉回内存。
+     */
+    private record ShiftRevenueSource(List<Map<String, Object>> methodRows,
+                                      int totalCount,
                                       Map<String, BigDecimal> returnsByMethod) {
     }
 
-    /** 加载本班次开始后的交易记录与已完成退货；失败抛给后台任务的错误回调（此处**不得触碰 UI**）。 */
+    /** 加载本班次开始后的营收聚合与已完成退货；失败抛给后台任务的错误回调（此处**不得触碰 UI**）。 */
     private ShiftRevenueSource loadShiftTransactions(Shift activeShift) throws SQLException {
         String start = activeShift.startTime.atZone(java.time.ZoneId.systemDefault())
             .toLocalDateTime()
             .format(DateTimeFormats.STANDARD_DATE_TIME);
         String end = java.time.LocalDateTime.now().format(DateTimeFormats.STANDARD_DATE_TIME);
-        List<Transaction> transactions = DAOFactory.getInstance().getTransactionDAO().findByDateRange(start, end);
+        List<Map<String, Object>> methodRows = DAOFactory.getInstance().getTransactionDAO().revenueByMethodBetween(start, end);
+        // closingTransactionCount 是原始笔数（含已整单退款），与净额分桶刻意不同口径
+        int totalCount = DAOFactory.getInstance().getTransactionDAO().countAllBetween(start, end);
         Map<String, BigDecimal> returnsByMethod = TransactionService.returnsByMethod(
             DAOFactory.getInstance().getReturnOrderDAO().findCompletedReturnsBetween(start, end));
-        return new ShiftRevenueSource(transactions, returnsByMethod);
+        return new ShiftRevenueSource(methodRows, totalCount, returnsByMethod);
     }
 
     /** 班次营收分类统计 */
@@ -807,7 +812,7 @@ public class ShiftController {
 
     /**
      * 按支付方式归类班次营收（净额口径，TD-003）：
-     * 已整单退款的交易不计入，再按退款方式扣掉本班次已完成的退货金额
+     * 已整单退款的交易在 SQL 聚合时已排除，再按退款方式扣掉本班次已完成的退货金额
      * （现金退款减少现金桶，退回余额只影响总额）。
      */
     private ShiftRevenueStats categorizeShiftRevenue(ShiftRevenueSource source) {
@@ -817,18 +822,16 @@ public class ShiftController {
         BigDecimal cardRevenue = BigDecimal.ZERO;
         BigDecimal totalRevenue = BigDecimal.ZERO;
 
-        for (Transaction t : source.transactions()) {
-            if ("REFUNDED".equals(t.status) || t.getFinalAmount() == null) {
-                continue;
-            }
-            totalRevenue = totalRevenue.add(t.getFinalAmount());
-            // 归一化后再分桶：此前只认「现金」/CASH 等固定字面量，繁体或英文文案会落进"无桶"
-            // （总额里有、分项里没有，交班对不上账）
-            switch (com.cashier.util.I18nUiUtils.canonicalPaymentMethod(t.paymentMethod)) {
-                case "CASH" -> cashRevenue = cashRevenue.add(t.getFinalAmount());
-                case "WECHAT" -> wechatRevenue = wechatRevenue.add(t.getFinalAmount());
-                case "ALIPAY" -> alipayRevenue = alipayRevenue.add(t.getFinalAmount());
-                case "CARD" -> cardRevenue = cardRevenue.add(t.getFinalAmount());
+        for (Map<String, Object> row : source.methodRows()) {
+            BigDecimal amount = (BigDecimal) row.get("amount");
+            totalRevenue = totalRevenue.add(amount);
+            // DAO 已按归一化代码合并（TD-002）：此前只认「现金」/CASH 等固定字面量，
+            // 繁体或英文文案会落进"无桶"（总额里有、分项里没有，交班对不上账）
+            switch (String.valueOf(row.get("code"))) {
+                case "CASH" -> cashRevenue = cashRevenue.add(amount);
+                case "WECHAT" -> wechatRevenue = wechatRevenue.add(amount);
+                case "ALIPAY" -> alipayRevenue = alipayRevenue.add(amount);
+                case "CARD" -> cardRevenue = cardRevenue.add(amount);
                 default -> { /* 会员余额等其它方式计入总额，不分桶 */ }
             }
         }

@@ -4,7 +4,6 @@ import com.cashier.i18n.I18nKeys;
 
 import com.cashier.i18n.I18nManager;
 import com.cashier.dao.DAOFactory;
-import com.cashier.model.Transaction;
 import com.cashier.service.TransactionService;
 import com.cashier.util.CurrencyUtil;
 import com.cashier.util.DateTimeFormats;
@@ -110,7 +109,25 @@ public class StatisticsController {
     @FXML
     private BarChart<String, Number> categorySalesBarChart;
 
-    private List<Transaction> allTransactions = new java.util.ArrayList<>();
+    /**
+     * 统计页的一次取数结果（TD-029）：全部由后台线程在 SQL 里聚合好，FX 线程只做渲染。
+     * 字段为 DAO 返回的行集合（不可变视图），跨线程传递安全。
+     */
+    private record StatisticsData(List<Map<String, Object>> methodRows,
+                                  List<Map<String, Object>> productRows,
+                                  List<Map<String, Object>> categoryRows,
+                                  List<Map<String, Object>> hourlyRows,
+                                  List<Map<String, Object>> dailyRows,
+                                  Map<String, BigDecimal> returnsByMethod,
+                                  Map<String, BigDecimal> returnsByDay) {
+        static StatisticsData empty() {
+            return new StatisticsData(List.of(), List.of(), List.of(), List.of(), List.of(),
+                Map.of(), Map.of());
+        }
+    }
+
+    /** 最近一次成功加载的有效交易笔数（净额口径），供导出守卫判断"有无数据"。 */
+    private int lastEffectiveTransactionCount;
 
     /** 防止重复触发查询（后台线程仍在执行时忽略新查询） */
     private boolean statisticsQueryInProgress;
@@ -247,27 +264,34 @@ public class StatisticsController {
         final String start = startDate.atStartOfDay().format(DateTimeFormats.STANDARD_DATE_TIME);
         final String end = endDate.plusDays(1).atStartOfDay().minusSeconds(1).format(DateTimeFormats.STANDARD_DATE_TIME);
 
-        logger.info("StatisticsController: 后台加载交易数据开始...");
+        logger.info("StatisticsController: 后台加载统计数据开始...");
         Thread worker = new Thread(() -> {
             try {
-                final List<Transaction> transactions = DAOFactory.getInstance().getTransactionDAO().findByDateRange(start, end);
+                // TD-029：聚合全部下推到 SQL（SUM/GROUP BY），不再把区间内每笔交易连同明细
+                // JOIN 成对象拉回来（用户可选任意区间，宽区间会把堆吃满）。
+                // 返回行数 = 分组数（支付方式/商品/分类/小时/天），与区间内交易量无关。
+                var transactionDAO = DAOFactory.getInstance().getTransactionDAO();
                 // 区间内已完成的退货（净额口径，TD-003）：与查库同在后台线程，不能放 FX 线程
-                final Map<String, BigDecimal> returnsByMethod = TransactionService.returnsByMethod(
-                    DAOFactory.getInstance().getReturnOrderDAO().findCompletedReturnsBetween(start, end));
+                var completedReturns = DAOFactory.getInstance().getReturnOrderDAO()
+                    .findCompletedReturnsBetween(start, end);
+                final StatisticsData data = new StatisticsData(
+                    transactionDAO.revenueByMethodBetween(start, end),
+                    transactionDAO.productSalesBetween(start, end),
+                    transactionDAO.categorySalesBetween(start, end),
+                    transactionDAO.hourlySalesBetween(start, end),
+                    transactionDAO.summarizeDailyBetween(start, end),
+                    TransactionService.returnsByMethod(completedReturns),
+                    TransactionService.returnsByDay(completedReturns));
                 javafx.application.Platform.runLater(() -> {
                     statisticsQueryInProgress = false;
-                    allTransactions = transactions;
-                    logger.info("StatisticsController: 加载了 {} 条交易记录", allTransactions.size());
-                    // 计算统计数据（内存聚合，量级小，放 FX 更新 UI 安全）
-                    calculateStatistics(allTransactions, returnsByMethod);
+                    renderStatistics(data);
                 });
             } catch (SQLException e) {
-                logger.error("加载交易数据失败", e);
+                logger.error("加载统计数据失败", e);
                 javafx.application.Platform.runLater(() -> {
                     statisticsQueryInProgress = false;
                     showError(com.cashier.i18n.I18nManager.getInstance().get(I18nKeys.Error.LOAD_DATA) + ": " + e.getMessage());
-                    allTransactions = new java.util.ArrayList<>();
-                    calculateStatistics(allTransactions, Map.of());
+                    renderStatistics(StatisticsData.empty());
                 });
             }
         }, "statistics-query");
@@ -293,105 +317,91 @@ public class StatisticsController {
     }
 
     /**
-     * 计算统计数据。
+     * 渲染统计数据（FX 线程，只读后台已经聚合好的 {@link StatisticsData}）。
      *
-     * <p>营业额为净额口径（TD-003）：已整单退款（{@code status='REFUNDED'}）的交易完全不计入
-     * （销售额/渠道桶/商品/分类/时段统计一并剔除），再按退款方式扣掉该区间已完成的退货金额。</p>
+     * <p>营业额为净额口径（TD-003）：已整单退款（{@code status='REFUNDED'}）的交易在 SQL 聚合时
+     * 就已剔除（销售额/渠道桶/商品/分类/时段/趋势一并剔除），再按退款方式扣掉该区间已完成的退货金额。
+     * 趋势折线同样对齐净额口径：日聚合 − 按退货完成日冲减，与月报 {@code dailyAmounts} 一致。</p>
      *
-     * @param returnsByMethod 区间内已完成退货金额（归一化支付方式 → 金额）
+     * @param data 后台线程聚合好的取数结果
      */
-    private void calculateStatistics(List<Transaction> transactions,
-                                     Map<String, BigDecimal> returnsByMethod) {
-        // 总销售额
+    private void renderStatistics(StatisticsData data) {
+        // 总销售额 / 笔数 / 会员销售额：来自按支付方式聚合的行（排除 REFUNDED 后的净销售）
         double totalSales = 0.0;
         int transactionCount = 0;
+        double memberSales = 0.0;
 
-        // 按支付方式统计
+        // 按支付方式统计（DAO 已归一化合并，code 是 CASH/WECHAT/ALIPAY/CARD/... 代码）
         double cashSales = 0.0;
         double wechatSales = 0.0;
         double alipaySales = 0.0;
         double cardSales = 0.0;
-        double memberSales = 0.0;
 
-        // 商品统计
-        Map<String, Integer> productCountMap = new HashMap<>();
-        Map<String, Double> productAmountMap = new HashMap<>();
+        for (Map<String, Object> row : data.methodRows()) {
+            transactionCount += ((Number) row.get("count")).intValue();
+            double amount = ((BigDecimal) row.get("amount")).doubleValue();
+            memberSales += ((BigDecimal) row.get("memberAmount")).doubleValue();
+            totalSales += amount;
+            switch (String.valueOf(row.get("code"))) {
+                case "CASH" -> cashSales += amount;
+                case "WECHAT" -> wechatSales += amount;
+                case "ALIPAY" -> alipaySales += amount;
+                case "CARD" -> cardSales += amount;
+                default -> logger.debug("跳过未知支付方式统计: {}", row.get("code"));
+            }
+        }
 
-        // 分类统计
+        // 商品统计：SQL 已按 quantity 倒序，第一名即热销商品
+        Map<String, Integer> productCountMap = new LinkedHashMap<>();
+        Map<String, Double> productAmountMap = new LinkedHashMap<>();
+        for (Map<String, Object> row : data.productRows()) {
+            String name = (String) row.get("name");
+            productCountMap.put(name, ((Number) row.get("quantity")).intValue());
+            productAmountMap.put(name, ((BigDecimal) row.get("amount")).doubleValue());
+        }
+
+        // 分类统计（明细没有商品 ID 或商品已删时 DAO 返回 NULL 分类；空串同样按未分类展示）
         Map<String, Integer> categoryCountMap = new HashMap<>();
         Map<String, Double> categoryAmountMap = new HashMap<>();
+        String uncategorized = I18nManager.getInstance().get(I18nKeys.Report.UNCATEGORIZED);
+        for (Map<String, Object> row : data.categoryRows()) {
+            String category = (String) row.get("category");
+            if (category == null || category.isEmpty()) {
+                category = uncategorized;
+            }
+            categoryCountMap.put(category, ((Number) row.get("quantity")).intValue());
+            categoryAmountMap.put(category, ((BigDecimal) row.get("amount")).doubleValue());
+        }
 
-        // 小时统计
-        Map<Integer, Integer> hourCountMap = new HashMap<>();
-        Map<Integer, Double> hourAmountMap = new HashMap<>();
-
-        for (Transaction t : transactions) {
-            // 已整单退款的交易不计营业额，也不再进商品/分类/时段统计（净额口径，TD-003）
-            if ("REFUNDED".equals(t.status)) {
+        // 小时统计（键形如 "yyyy-MM-dd HH"，截末两位转小时；脏数据按解析失败跳过）
+        Map<Integer, Integer> hourCountMap = new TreeMap<>();
+        Map<Integer, Double> hourAmountMap = new TreeMap<>();
+        for (Map<String, Object> row : data.hourlyRows()) {
+            String hourKey = (String) row.get("hourKey");
+            if (hourKey == null || hourKey.length() < 13) {
                 continue;
             }
-            transactionCount++;
-            totalSales += t.getFinalAmount().doubleValue();
-
-            // 支付方式统计：先归一化（历史/接口可能存 CASH 等代码形式），再分桶
-            switch (com.cashier.util.I18nUiUtils.canonicalPaymentMethod(t.paymentMethod)) {
-                case "CASH":
-                    cashSales += t.getFinalAmount().doubleValue();
-                    break;
-                case "WECHAT":
-                    wechatSales += t.getFinalAmount().doubleValue();
-                    break;
-                case "ALIPAY":
-                    alipaySales += t.getFinalAmount().doubleValue();
-                    break;
-                case "CARD":
-                    cardSales += t.getFinalAmount().doubleValue();
-                    break;
-                default:
-                    logger.debug("跳过未知支付方式统计: {}", t.paymentMethod);
-                    break;
-            }
-
-            // 会员统计
-            if (t.memberPhone != null && !t.memberPhone.isEmpty()) {
-                memberSales += t.getFinalAmount().doubleValue();
-            }
-
-            // 商品统计
-            if (t.items != null) {
-                for (var item : t.items) {
-                    productCountMap.put(item.name, productCountMap.getOrDefault(item.name, 0) + item.quantity);
-                    productAmountMap.put(item.name, productAmountMap.getOrDefault(item.name, 0.0) + item.getPrice().multiply(BigDecimal.valueOf(item.quantity)).doubleValue());
-
-                    // 分类统计
-                    String category = item.category;
-                    if (category == null || category.isEmpty()) {
-                        category = I18nManager.getInstance().get(I18nKeys.Report.UNCATEGORIZED);
-                    }
-                    categoryCountMap.put(category, categoryCountMap.getOrDefault(category, 0) + item.quantity);
-                    categoryAmountMap.put(category, categoryAmountMap.getOrDefault(category, 0.0) + item.getPrice().multiply(BigDecimal.valueOf(item.quantity)).doubleValue());
-                }
-            }
-
-            // 小时统计
             try {
-                java.time.format.DateTimeFormatter sdf = DateTimeFormats.STANDARD_DATE_TIME;
-                int hour = java.time.LocalDateTime.parse(t.timestamp, sdf).getHour();
-                hourCountMap.put(hour, hourCountMap.getOrDefault(hour, 0) + 1);
-                hourAmountMap.put(hour, hourAmountMap.getOrDefault(hour, 0.0) + t.getFinalAmount().doubleValue());
-            } catch (Exception e) {
-                // 解析失败，跳过
+                int hour = Integer.parseInt(hourKey.substring(11));
+                // 跨天查询时同一小时有多行（不同日期的 hourKey 不同），必须累加
+                hourCountMap.merge(hour, ((Number) row.get("count")).intValue(), Integer::sum);
+                hourAmountMap.merge(hour, ((BigDecimal) row.get("amount")).doubleValue(), Double::sum);
+            } catch (NumberFormatException e) {
+                // 时间戳格式损坏，跳过（与原内存聚合的 parse-fail-skip 等价）
             }
         }
 
         // 营业额净额口径（TD-003）：扣掉区间内已完成的退货，并按退款方式冲减对应渠道桶。
         // 现金退款减少现金桶、退回余额只影响总额——与日报/交班同一口径。
+        Map<String, BigDecimal> returnsByMethod = data.returnsByMethod();
         BigDecimal refundedAmount = TransactionService.totalReturns(returnsByMethod);
         totalSales -= refundedAmount.doubleValue();
         cashSales -= channelReturns(returnsByMethod, "CASH");
         wechatSales -= channelReturns(returnsByMethod, "WECHAT");
         alipaySales -= channelReturns(returnsByMethod, "ALIPAY");
         cardSales -= channelReturns(returnsByMethod, "CARD");
+
+        lastEffectiveTransactionCount = transactionCount;
 
         // 更新UI
         totalSalesLabel.setText(CurrencyUtil.format(totalSales));
@@ -405,10 +415,10 @@ public class StatisticsController {
 
         // 找出销售最多的商品
         if (!productCountMap.isEmpty()) {
-            String topProduct = Collections.max(productCountMap.entrySet(), Map.Entry.comparingByValue()).getKey();
-            topProductLabel.setText(topProduct);
-            topProductCountLabel.setText(String.valueOf(productCountMap.get(topProduct)));
-            topProductAmountLabel.setText(CurrencyUtil.format(productAmountMap.get(topProduct)));
+            Map.Entry<String, Integer> top = productCountMap.entrySet().iterator().next();
+            topProductLabel.setText(top.getKey());
+            topProductCountLabel.setText(String.valueOf(top.getValue()));
+            topProductAmountLabel.setText(CurrencyUtil.format(productAmountMap.get(top.getKey())));
         } else {
             topProductLabel.setText(com.cashier.i18n.I18nManager.getInstance().get(I18nKeys.Statistics.NO_DATA));
             topProductCountLabel.setText(com.cashier.i18n.I18nManager.getInstance().get(I18nKeys.MemberEdit.POINTS_HINT));
@@ -421,8 +431,16 @@ public class StatisticsController {
         // 更新小时表格
         updateHourlyTable(hourCountMap, hourAmountMap);
 
-        // 更新图表
-        updateCharts(cashSales, wechatSales, alipaySales, cardSales, transactions, categoryCountMap, categoryAmountMap);
+        // 更新图表（趋势 = 日聚合 − 按退货完成日冲减，与月报 dailyAmounts 同口径）
+        Map<String, BigDecimal> dailyNet = new TreeMap<>();
+        for (Map<String, Object> row : data.dailyRows()) {
+            dailyNet.merge((String) row.get("day"), (BigDecimal) row.get("amount"), BigDecimal::add);
+        }
+        for (Map.Entry<String, BigDecimal> entry : data.returnsByDay().entrySet()) {
+            dailyNet.merge(entry.getKey(), entry.getValue().negate(), BigDecimal::add);
+        }
+        updateCharts(cashSales, wechatSales, alipaySales, cardSales, dailyNet,
+            categoryCountMap, categoryAmountMap);
     }
 
     /**
@@ -464,7 +482,9 @@ public class StatisticsController {
      */
     @FXML
     public void handleExport() {
-        if (allTransactions == null || allTransactions.isEmpty()) {
+        // TD-029 后明细列表不再落地内存，按聚合出的有效笔数判断有无数据。
+        // 行为变化：区间内全是已退款交易时，此前（明细非空）可导出空口径报表，现在提示无数据。
+        if (lastEffectiveTransactionCount <= 0) {
             showError(com.cashier.i18n.I18nManager.getInstance().get("runtime.no_export_statistics"));
             return;
         }
@@ -575,13 +595,13 @@ public class StatisticsController {
      * 更新图表
      */
     private void updateCharts(double cashSales, double wechatSales, double alipaySales, double cardSales,
-                             List<Transaction> transactions, Map<String, Integer> categoryCountMap,
+                             Map<String, BigDecimal> dailyNet, Map<String, Integer> categoryCountMap,
                              Map<String, Double> categoryAmountMap) {
         // 更新支付方式分布饼图
         updatePaymentMethodPieChart(cashSales, wechatSales, alipaySales, cardSales);
 
         // 更新销售趋势折线图
-        updateSalesTrendLineChart(transactions);
+        updateSalesTrendLineChart(dailyNet);
 
         // 更新分类销售柱状图
         updateCategorySalesBarChart(categoryCountMap, categoryAmountMap);
@@ -621,28 +641,13 @@ public class StatisticsController {
     /**
      * 更新销售趋势折线图
      */
-    private void updateSalesTrendLineChart(List<Transaction> transactions) {
-        // 按日期统计销售额
-        Map<String, Double> dailySalesMap = new TreeMap<>();
-        java.time.format.DateTimeFormatter formatter = DateTimeFormats.DATE;
-        
-        for (Transaction t : transactions) {
-            try {
-                java.time.LocalDate date = java.time.LocalDateTime.parse(t.timestamp, DateTimeFormats.STANDARD_DATE_TIME)
-                    .toLocalDate();
-                String dateStr = date.format(formatter);
-                dailySalesMap.put(dateStr, dailySalesMap.getOrDefault(dateStr, 0.0) + t.getFinalAmount().doubleValue());
-            } catch (Exception e) {
-                // 解析失败，跳过
-            }
-        }
-        
-        // 创建数据系列
+    private void updateSalesTrendLineChart(Map<String, BigDecimal> dailyNet) {
+        // 创建数据系列（键已是 yyyy-MM-dd 日聚合，净额口径：日销售 − 当日完成的退货）
         XYChart.Series<String, Number> series = new XYChart.Series<>();
         series.setName(I18nManager.getInstance().get(I18nKeys.Chart.SERIES_SALES));
-        
-        for (Map.Entry<String, Double> entry : dailySalesMap.entrySet()) {
-            series.getData().add(new XYChart.Data<>(entry.getKey(), entry.getValue()));
+
+        for (Map.Entry<String, BigDecimal> entry : dailyNet.entrySet()) {
+            series.getData().add(new XYChart.Data<>(entry.getKey(), entry.getValue().doubleValue()));
         }
         
         salesTrendLineChart.getData().clear();

@@ -33,7 +33,7 @@
 | TD-026 | 建库/建表/迁移失败被 catch 吞掉（启动看似成功，随后页面全报 SQL 错） | 运维/可诊断性 | **已修复（2026-09）**：`initializeDatabase` 抛 `SQLException`，由静态块转成"初始化失败 + 排查指引"；门禁 + 变异 | 启动排障 |
 | TD-027 | `ProductDataImporter` 的 ZIP 分支必抛 `Stream closed`（已实测复现），`importFromGitHub` 零调用方 | 死代码/潜在缺陷 | **已关闭（2026-10，产品决定：删）**：删除 `importFromGitHub`/`downloadAndParseData`/`parseZipData`/`DATA_FILES`/GitHub URL 与随之无用的 import（782→595 行）；只保留在用的 `importFromCSV` | — |
 | TD-028 | Apache POI 5.2.5 受 CVE-2025-31672 影响（poi-ooxml < 5.4.0） | 依赖安全 | **已评估（2026-09）**：本仓库只用 POI **写** xlsx，全仓库没有解析外部 Office 文件的路径 → 该 CVE 不可达；升级到 ≥5.4.0 属加固，非必须 | 依赖升级窗口 |
-| TD-029 | 月报/任意区间报表用 `findByDateRange(start,end)` 全量 JOIN 物化到内存 | 性能 | **已修（2026-10，月报部分）**：月报改 `summarizeDailyBetween` SQL 聚合（返回行数 = 当月天数）；**日报与桌面统计/交班仍需逐笔明细**（日报响应带 `transactions`、统计页与交班要展示/结算明细，窗口天然有界），登记为剩余 | 大数据量门店 |
+| TD-029 | 月报/任意区间报表用 `findByDateRange(start,end)` 全量 JOIN 物化到内存 | 性能 | **已修（2026-12，TD-029 收口）**：月报 `summarizeDailyBetween`；统计页与交班改 SQL 聚合（`revenueByMethodBetween`/`countAllBetween`/`productSalesBetween`/`categorySalesBetween`/`hourlySalesBetween`），不再物化逐笔明细；统计页趋势图对齐净额口径（日聚合−按退货完成日冲减，与月报一致）；**日报不动**（契约带 `transactions` 明细，窗口固定 1 天有界）；后续批次：`ProfitReportController:450`、`InventoryReportController:450`、`TransactionController:202/442`、`TransactionApiController:571`（todayStats）仍用无 limit 物化 | 大数据量门店 |
 | TD-030 | 首次登录改密对话框取消后，登录界面永久禁用（只能杀进程） | UI 缺陷 | **已修复（2026-09）**：改密对话框返回后，凡未真正切到主界面（取消/关窗/改密失败/无 application）一律 `setLoginState(false)`；1 项门禁 + 变异验证 | 强制改密 |
 | TD-031 | 网关下单在 FX 线程且 HttpClient 无任何超时 → 收银台可无限卡死 | 体验/健壮性 | **已修复（2026-09）**：两个渠道都加 `connectTimeout(5s)` + 请求 `timeout(15s)`；两个收银台的下单改走 `UIOptimizer.runInBackground`（异步窗口内置 `paymentInProgress` 防重复提交）；2 项门禁 + 变异验证 | 电子支付 |
 | TD-032 | FX 线程同步查库若干处（选品框逐字符搜索、每次购物车变更查促销、登录时同步启动两个服务） | 性能 | **已修（2026-10）**：三处都改掉——选品框（采购/盘点）加 300ms 防抖 + 后台查询；`selectBestPromotion` 走 30s TTL 缓存、写在 `PromotionDAO` 写入处失效（任何写路径都覆盖）；登录后三个常驻服务改由 daemon 线程启动（`startPostLoginServices`） | 界面流畅度 |
@@ -1620,13 +1620,36 @@ autocommit 连接；`insertWithConnection` 内部先插表头（提交），再�
 `new XSSFWorkbook()` **写**文件，没有任何解析上传/下载 Office 文件的代码路径 → 该 CVE 在本项目
 **不可达**。若日后加入 Excel 导入（`ProductDataImporter` 目前只读 CSV），必须同批升级到 ≥5.4.0。
 
-### TD-029 报表按区间全量物化
+### TD-029 报表按区间全量物化 — **已修（2026-12，收口）**
 
 `ReportApiController:49/128`（日/月报）、`StatisticsController:253`（用户可选区间）、
-`ShiftController:789` 用 `TransactionDAORefactored.findByDateRange(start, end)`，
-实现是 4 表 JOIN 把区间内**每一笔交易和每一条明细**都构造成对象再在 Java 侧聚合。
-列表接口已有 `findByDateRange(start, end, limit)` 重载（`TransactionApiController:46` 已用）。
-建议：报表侧改为 SQL 聚合（`SUM`/`GROUP BY`）或分页流式处理。
+`ShiftController:789` 原先用 `TransactionDAORefactored.findByDateRange(start, end)`——
+4 表 JOIN 把区间内**每一笔交易和每一条明细**都构造成对象再在 Java 侧聚合。处置：
+
+- **月报**（2026-10 已修）：`summarizeDailyBetween` SQL 聚合，返回行数 = 当月天数。
+- **统计页**（2026-12 修复）：后台取数改为 5 个 SQL 聚合——`revenueByMethodBetween`（支付方式桶，
+  DAO 内按 canonical 归一化合并，含 `member_phone <> ''` 的会员销售额列）、`productSalesBetween`
+  （`SUM(price*quantity)`，与原内存口径一致，不用 subtotal）、`categorySalesBetween`（LEFT JOIN
+  products，NULL 分类原样返回、控制器映射"未分类"）、`hourlySalesBetween`（`LEFT(timestamp,13)`，
+  跨天同小时由控制器 `merge` 累加）、`summarizeDailyBetween`（趋势图）。`calculateStatistics`
+  改纯渲染；`allTransactions` 字段删除，导出守卫改"聚合笔数 > 0"（行为变化：区间全为 REFUNDED
+  时原来可导出、现在提示无数据）。**趋势折线图对齐净额口径**（原实现把 REFUNDED 交易也算进趋势、
+  不扣退货，与页面 javadoc"一并剔除"矛盾；现改为日聚合 − 按退货完成日冲减，与月报 `dailyAmounts`
+  逐位一致——产品确认）。
+- **交班**（2026-12 修复）：`loadShiftTransactions` 改 `revenueByMethodBetween` + `countAllBetween`
+  + `findCompletedReturnsBetween`；不再拉本班次逐笔交易。`closingTransactionCount` 口径不变
+  （**原始笔数含 REFUNDED**，`countAllBetween` 刻意无 status 过滤，与净额分桶不同口径）；
+  `categorizeShiftRevenue` 吃聚合行，退货冲减逻辑不变。
+- **日报不动**：响应契约带整日 `transactions` 明细（含 REFUNDED 供对账），物化不可避免，
+  且窗口固定 1 天天然有界。
+- **后续批次（仍用无 limit 物化，本轮未动）**：`ProfitReportController:450`、
+  `InventoryReportController:450`、`TransactionController:202/442`（UI 列表，TD-006 口径）、
+  `TransactionApiController:571`（todayStats，窗口固定当天）。
+- 门禁同步：`PerformancePolicyTest.statisticsReportQueriesTransactionsByDateRange` 改钉
+  `revenueByMethodBetween(`、`desktopTransactionViewsUseDateRangeOrAggregates` 的交班断言改钉
+  `revenueByMethodBetween(/countAllBetween(`；`FxThreadDbPolicyTest.endShiftSettlementRunsOffTheFxThread`
+  loader 断言改钉三个新调用。行为测试见 `TransactionDAOTest` 的 3 项区间聚合用例
+  （归一化合并/排除 REFUNDED/空串手机号不计会员、单价×数量口径、NULL 分类、小时分桶）。
 
 ### TD-030 改密对话框取消 → 登录界面永久禁用（优先） — **已修复，见下文专节**
 
