@@ -104,7 +104,8 @@ class PerformancePolicyTest {
             "src/main/java/com/cashier/controller/InventoryReportController.java"
         ));
 
-        assertTrue(controller.contains("getTransactionDAO().findByDateRange("));
+        assertTrue(controller.contains("getTransactionDAO().salesTimelineBetween("));
+        assertFalse(controller.contains("getTransactionDAO().findByDateRange("));
         assertTrue(controller.contains("allProducts = new ArrayList<>()"));
         assertTrue(controller.contains("INVENTORY_REPORT_PRODUCT_LIMIT = 5000"));
         assertTrue(controller.contains("loadReportData(categoryName, startDate, endDate)"));
@@ -112,7 +113,7 @@ class PerformancePolicyTest {
         assertTrue(controller.contains("FIRST_PAGE"));
         assertTrue(controller.contains("productDAO.findAll(FIRST_PAGE, INVENTORY_REPORT_PRODUCT_LIMIT)"));
         assertTrue(controller.contains("loadAllCategoryNames()"));
-        assertTrue(controller.contains("buildSalesStatsMap()"));
+        assertTrue(controller.contains("buildSalesStatsMap("));
         assertTrue(controller.contains("SalesStats"));
         assertFalse(controller.contains("getTransactionDAO().findAll()"));
         assertFalse(controller.contains("allProducts = productDAO.findAll()"));
@@ -618,8 +619,9 @@ class PerformancePolicyTest {
         assertFalse(shiftController.contains("ShiftDAO.findAll()"));
         assertFalse(shiftController.contains("getTransactionDAO().findAll()"));
 
-        assertTrue(profitReportController.contains("findTransactionsByDateRange(startDate"));
-        assertTrue(profitReportController.contains("getTransactionDAO().findByDateRange("));
+        // TD-029 后续批次：利润报表销售侧下推 SQL 聚合（按天×商品），不再物化区间交易
+        assertTrue(profitReportController.contains("getTransactionDAO().profitSalesBetween("));
+        assertFalse(profitReportController.contains("getTransactionDAO().findByDateRange("));
         assertFalse(profitReportController.contains("allTransactions = TransactionDAO.findAll();"));
     }
 

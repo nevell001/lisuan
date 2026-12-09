@@ -287,4 +287,87 @@ class TransactionDAOTest extends DatabaseTestBase {
         assertNotNull(hour11, "11 点桶必须存在: " + rows);
         assertEquals(1, ((Number) hour11.get("count")).intValue());
     }
+
+    @Test
+    @DisplayName("利润聚合按（天 × 商品）分组：同商品不同价合并、排除 REFUNDED")
+    void profitSalesBetweenGroupsByDayAndProduct() throws Exception {
+        ProductDAORefactored productDAO = DAOFactory.getInstance().getProductDAO();
+        Product product = new Product(0, "RPT-PRF-001", "利润聚合商品", 10.0, 10, "利润测试分类",
+            "RPT-BAR-PRF", "件", "描述", "品牌", "供应商", "规格", 0, 1.0);
+        assertTrue(productDAO.insert(product));
+
+        insertTransaction("T-PRF-001", "2026-08-29 09:00:00", "现金");
+        insertTransaction("T-PRF-002", "2026-08-29 15:00:00", "现金");
+        insertTransaction("T-PRF-003", "2026-08-30 10:00:00", "现金");
+        insertTransaction("T-PRF-004", "2026-08-29 18:00:00", "现金");
+        try (Connection conn = getTestConnection()) {
+            try (java.sql.Statement stmt = conn.createStatement()) {
+                // 同一天同商品、不同单价的两行 → 合并成一组，amount = Σ price×quantity
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-PRF-001', " + product.id + ", '利润聚合商品', 2.5, 2, 999)");
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-PRF-002', " + product.id + ", '利润聚合商品', 10, 3, 999)");
+                // 另一天单独成组
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-PRF-003', " + product.id + ", '利润聚合商品', 10, 1, 999)");
+                // 已退款交易的明细不得计入
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-PRF-004', " + product.id + ", '利润聚合商品', 10, 50, 999)");
+            }
+            try (java.sql.Statement stmt = conn.createStatement()) {
+                stmt.execute("UPDATE transactions SET status = 'REFUNDED' WHERE transaction_id = 'T-PRF-004'");
+            }
+        }
+
+        List<Map<String, Object>> rows = transactionDAO.profitSalesBetween(
+            "2026-08-29 00:00:00", "2026-08-30 23:59:59");
+
+        Map<String, Object> day29 = rows.stream()
+            .filter(row -> "2026-08-29".equals(row.get("dayKey"))).findFirst().orElse(null);
+        assertNotNull(day29, "29 日的组必须存在: " + rows);
+        assertEquals(5, ((Number) day29.get("quantity")).intValue(), "2+3 件合并，退款单的 50 件不计");
+        assertEquals(0, BigDecimal.valueOf(35.0).compareTo((BigDecimal) day29.get("amount")),
+            "金额 = Σ price×quantity（2.5×2 + 10×3 = 35），不用 subtotal");
+
+        Map<String, Object> day30 = rows.stream()
+            .filter(row -> "2026-08-30".equals(row.get("dayKey"))).findFirst().orElse(null);
+        assertNotNull(day30, "30 日的组必须存在: " + rows);
+        assertEquals(1, ((Number) day30.get("quantity")).intValue());
+    }
+
+    @Test
+    @DisplayName("销量时间线聚合：合计销量与最后销售日，含已退款交易（流转口径）")
+    void salesTimelineBetweenAggregatesQuantityAndLastSale() throws Exception {
+        ProductDAORefactored productDAO = DAOFactory.getInstance().getProductDAO();
+        Product product = new Product(0, "RPT-TML-001", "时间线聚合商品", 10.0, 10, "时间线测试分类",
+            "RPT-BAR-TML", "件", "描述", "品牌", "供应商", "规格", 0, 1.0);
+        assertTrue(productDAO.insert(product));
+
+        insertTransaction("T-TML-001", "2026-08-31 09:00:00", "现金");
+        insertTransaction("T-TML-002", "2026-09-01 12:00:00", "现金");
+        insertTransaction("T-TML-003", "2026-09-02 08:00:00", "现金");
+        try (Connection conn = getTestConnection()) {
+            try (java.sql.Statement stmt = conn.createStatement()) {
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-TML-001', " + product.id + ", '时间线聚合商品', 10, 2, 20)");
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-TML-002', " + product.id + ", '时间线聚合商品', 10, 3, 30)");
+                // 已退款交易**仍计入**销量与最后销售日（TD-003：流转口径刻意不排 REFUNDED）
+                stmt.execute("INSERT INTO transaction_items (transaction_id, product_id, product_name, price, quantity, subtotal) "
+                    + "VALUES ('T-TML-003', " + product.id + ", '时间线聚合商品', 10, 4, 40)");
+            }
+            try (java.sql.Statement stmt = conn.createStatement()) {
+                stmt.execute("UPDATE transactions SET status = 'REFUNDED' WHERE transaction_id = 'T-TML-003'");
+            }
+        }
+
+        Map<String, Object> row = transactionDAO.salesTimelineBetween(
+            "2026-08-31 00:00:00", "2026-09-02 23:59:59").stream()
+            .filter(item -> "时间线聚合商品".equals(item.get("name"))).findFirst().orElse(null);
+        assertNotNull(row, "销量时间线必须有该商品");
+        assertEquals(9, ((Number) row.get("quantity")).intValue(),
+            "销量是流转口径：已退款交易（4 件）也计入");
+        assertEquals("2026-09-02 08:00:00", row.get("lastSaleAt"),
+            "最后销售日取 MAX(timestamp)，含已退款交易");
+    }
 }

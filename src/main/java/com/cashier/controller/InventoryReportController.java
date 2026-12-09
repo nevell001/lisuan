@@ -7,7 +7,6 @@ import com.cashier.dao.DAOFactory;
 import com.cashier.dao.ProductDAORefactored;
 import com.cashier.model.Category;
 import com.cashier.model.Product;
-import com.cashier.model.Transaction;
 import com.cashier.util.CurrencyUtil;
 import com.cashier.util.DateTimeFormats;
 import com.cashier.util.UIOptimizer;
@@ -151,7 +150,8 @@ public class InventoryReportController {
     private Button exportButton;
 
     private List<Product> allProducts = new java.util.ArrayList<>();
-    private List<Transaction> allTransactions = new java.util.ArrayList<>();
+    /** 区间销量/最后销售日聚合（TD-029 后续批次）：SQL 按商品 GROUP BY，worker 内建好，FX 只读。 */
+    private Map<String, SalesStats> salesStatsByProduct = new java.util.HashMap<>();
     private Set<String> allCategories = new java.util.LinkedHashSet<>();
     private final ProductDAORefactored productDAO = DAOFactory.getInstance().getProductDAO();
 
@@ -292,7 +292,7 @@ public class InventoryReportController {
     private void loadData() {
         try {
             allProducts = new ArrayList<>();
-            allTransactions = new ArrayList<>();
+            salesStatsByProduct = new java.util.HashMap<>();
             allCategories = loadAllCategoryNames();
 
             // 加载分类列表到下拉框
@@ -309,7 +309,7 @@ public class InventoryReportController {
             logger.error("加载数据失败", e);
             showError(com.cashier.i18n.I18nManager.getInstance().get(I18nKeys.Error.LOAD_DATA) + ": " + e.getMessage());
             allProducts = new ArrayList<>();
-            allTransactions = new ArrayList<>();
+            salesStatsByProduct = new java.util.HashMap<>();
             allCategories = new TreeSet<>();
         }
     }
@@ -421,11 +421,11 @@ public class InventoryReportController {
             data -> {
                 if (data == null) {
                     allProducts = new ArrayList<>();
-                    allTransactions = new ArrayList<>();
+                    salesStatsByProduct = new java.util.HashMap<>();
                     return;
                 }
                 allProducts = data.products();
-                allTransactions = data.transactions();
+                salesStatsByProduct = data.salesStats();
                 renderStatistics(startDate, endDate, categoryName, turnoverThreshold,
                     slowSalesThreshold, inventoryDaysThreshold);
             },
@@ -447,23 +447,24 @@ public class InventoryReportController {
             }
             logger.info("库存报表加载商品 {} 条，单次上限 {}", products.size(), INVENTORY_REPORT_PRODUCT_LIMIT);
 
-            List<Transaction> transactions = DAOFactory.getInstance().getTransactionDAO().findByDateRange(
+            // TD-029 后续批次：销量/最后销售日下推 SQL 聚合（含已退款交易，流转口径），不再物化区间交易
+            List<Map<String, Object>> salesRows = DAOFactory.getInstance().getTransactionDAO().salesTimelineBetween(
                 startDate.atStartOfDay().format(DateTimeFormats.STANDARD_DATE_TIME),
                 endDate.plusDays(1).atStartOfDay().minusSeconds(1).format(DateTimeFormats.STANDARD_DATE_TIME));
-            return new ReportData(products, transactions);
+            return new ReportData(products, buildSalesStatsMap(salesRows));
         } catch (SQLException e) {
             logger.error("加载库存报表数据失败", e);
             return null;
         }
     }
 
-    /** 后台查询结果：商品 + 区间内交易。 */
-    private record ReportData(List<Product> products, List<Transaction> transactions) {
+    /** 后台查询结果：商品 + 区间销量聚合。 */
+    private record ReportData(List<Product> products, Map<String, SalesStats> salesStats) {
     }
 
-    /** FX 线程用：聚合 + 渲染（{@code allProducts}/{@code allTransactions} 已就绪）。 */
+    /** FX 线程用：聚合 + 渲染（{@code allProducts}/{@code salesStatsByProduct} 已就绪）。 */
     private void renderStatistics(LocalDate startDate, LocalDate endDate, String categoryName,
-                                  double turnoverThreshold, int slowSalesThreshold, int inventoryDaysThreshold) {        Map<String, SalesStats> salesStatsMap = buildSalesStatsMap();
+                                  double turnoverThreshold, int slowSalesThreshold, int inventoryDaysThreshold) {        Map<String, SalesStats> salesStatsMap = salesStatsByProduct;
 
         // 总商品数、总库存价值
         int totalProducts = 0;
@@ -589,22 +590,22 @@ public class InventoryReportController {
         updateCharts(productRecords, categoryQuantityMap, categoryAmountMap);
     }
 
-    private Map<String, SalesStats> buildSalesStatsMap() {
+    /** 把 salesTimelineBetween 的聚合行装配成 商品 → {销量, 最后销售日}（worker 内调用，含 parse）。 */
+    private Map<String, SalesStats> buildSalesStatsMap(List<Map<String, Object>> salesRows) {
         Map<String, SalesStats> statsMap = new HashMap<>();
-        for (Transaction transaction : allTransactions) {
-            if (transaction.items == null || transaction.timestamp == null) {
+        for (Map<String, Object> row : salesRows) {
+            String name = (String) row.get("name");
+            if (name == null) {
                 continue;
             }
             LocalDate saleDate;
             try {
-                saleDate = DateTimeFormats.parseStandard(transaction.timestamp).toLocalDate();
+                saleDate = DateTimeFormats.parseStandard((String) row.get("lastSaleAt")).toLocalDate();
             } catch (Exception e) {
                 continue;
             }
-            for (var item : transaction.items) {
-                statsMap.computeIfAbsent(item.name, ignored -> new SalesStats())
-                    .record(item.quantity, saleDate);
-            }
+            statsMap.computeIfAbsent(name, ignored -> new SalesStats())
+                .record(((Number) row.get("quantity")).intValue(), saleDate);
         }
         return statsMap;
     }

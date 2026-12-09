@@ -204,7 +204,8 @@ class FxThreadDbPolicyTest {
         String[][] loaders = {
             {"controller/InventoryReportController.java",
                 "private ReportData loadReportData(String categoryName, LocalDate startDate, LocalDate endDate)",
-                "getTransactionDAO().findByDateRange(",
+                // TD-029 后续批次：区间销量下推 SQL 聚合（salesTimelineBetween），不再物化交易列表
+                "getTransactionDAO().salesTimelineBetween(",
                 "() -> loadReportData(categoryName, startDate, endDate)"},
             {"controller/PurchaseReportController.java",
                 "private ReportData loadReportData(LocalDate startDate, LocalDate endDate)",

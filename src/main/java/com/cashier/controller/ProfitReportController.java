@@ -11,7 +11,6 @@ import com.cashier.model.Category;
 import com.cashier.model.Product;
 import com.cashier.model.ReturnOrder;
 import com.cashier.model.ReturnOrderItem;
-import com.cashier.model.Transaction;
 import org.slf4j.Logger;
 import com.cashier.util.LoggerFactoryUtil;
 import com.cashier.util.FormValidator;
@@ -144,7 +143,8 @@ public class ProfitReportController {
     private Button exportButton;
 
     // 声明即初始化：这些集合由异步回调赋值，别处可能在数据到达前读它（Windows 实测过 NPE）
-    private List<Transaction> allTransactions = new java.util.ArrayList<>();
+    /** 区间销售聚合行（TD-029 后续批次）：{dayKey, name, quantity, amount}，SQL 已按（天×商品）分好组。 */
+    private List<Map<String, Object>> profitSalesRows = new java.util.ArrayList<>();
     private Map<String, Double> productActualCostMap; // 商品实际成本（加权平均）
     private Map<String, Product> productNameMap; // 商品名称到商品的映射
     private Set<String> allCategories = new java.util.LinkedHashSet<>();
@@ -294,16 +294,12 @@ public class ProfitReportController {
         }
     }
 
-    private Map<String, Product> loadProductNameMap(List<Transaction> transactions) throws SQLException {
+    private Map<String, Product> loadProductNameMap(List<Map<String, Object>> salesRows) throws SQLException {
         Set<String> productNames = new HashSet<>();
-        for (Transaction transaction : transactions) {
-            if (transaction.items == null) {
-                continue;
-            }
-            for (Product item : transaction.items) {
-                if (item.name != null && !item.name.isBlank()) {
-                    productNames.add(item.name);
-                }
+        for (Map<String, Object> row : salesRows) {
+            String name = (String) row.get("name");
+            if (name != null && !name.isBlank()) {
+                productNames.add(name);
             }
         }
         return productDAO.findByNames(productNames);
@@ -408,9 +404,12 @@ public class ProfitReportController {
 
         Thread worker = new Thread(() -> {
             try {
-                // 后台加载：区间交易、交易涉及商品、加权平均成本
-                allTransactions = findTransactionsByDateRange(startDate, endDate);  // 查询结果直接替换（final 字段可重新赋值引用）
-                productNameMap = loadProductNameMap(allTransactions);
+                // 后台加载：区间销售聚合（TD-029 后续批次：SQL 按（天×商品）GROUP BY，不再把
+                // 区间内每笔交易连同明细物化到内存）、涉及商品、加权平均成本
+                profitSalesRows = DAOFactory.getInstance().getTransactionDAO().profitSalesBetween(
+                    startDate.atStartOfDay().format(DateTimeFormats.STANDARD_DATE_TIME),
+                    endDate.plusDays(1).atStartOfDay().minusSeconds(1).format(DateTimeFormats.STANDARD_DATE_TIME));
+                productNameMap = loadProductNameMap(profitSalesRows);
                 productActualCostMap = new HashMap<>();
                 loadProductActualCosts();
                 // 区间内已完成退货：查库必须在 worker 里做，聚合时（FX 线程）只做内存计算
@@ -419,19 +418,19 @@ public class ProfitReportController {
                 // 运营成本比例也是一次查库：必须在 worker 里取好，不能在 FX 线程渲染时再查
                 final double operatingCostRatio = loadOperatingCostRatio();
 
-                logger.info("利润报表加载完成: {} 条交易, {} 个商品, {} 个实际成本",
-                    allTransactions.size(), productNameMap.size(), productActualCostMap.size());
+                logger.info("利润报表加载完成: {} 个销售组, {} 个商品, {} 个实际成本",
+                    profitSalesRows.size(), productNameMap.size(), productActualCostMap.size());
                 javafx.application.Platform.runLater(() -> {
                     profitQueryInProgress = false;
                     // 计算统计数据（内存聚合 + UI 更新）
                     calculateStatistics(startDate, endDate, selectedCategory, operatingCostRatio);
                 });
             } catch (SQLException e) {
-                logger.error("加载利润报表交易记录失败", e);
+                logger.error("加载利润报表销售数据失败", e);
                 javafx.application.Platform.runLater(() -> {
                     profitQueryInProgress = false;
                     showError(com.cashier.i18n.I18nManager.getInstance().get(I18nKeys.Error.LOAD_DATA) + ": " + e.getMessage());
-                    allTransactions = new ArrayList<>();
+                    profitSalesRows = new ArrayList<>();
                     productNameMap = new HashMap<>();
                     productActualCostMap = new HashMap<>();
                     periodReturns = new ArrayList<>();
@@ -441,16 +440,6 @@ public class ProfitReportController {
         }, "profit-report-query");
         worker.setDaemon(true);
         worker.start();
-    }
-
-    private List<Transaction> findTransactionsByDateRange(LocalDate startDate, LocalDate endDate) throws SQLException {
-        if (startDate == null || endDate == null) {
-            return new ArrayList<>();
-        }
-        return DAOFactory.getInstance().getTransactionDAO().findByDateRange(
-            startDate.atStartOfDay().format(DateTimeFormats.STANDARD_DATE_TIME),
-            endDate.plusDays(1).atStartOfDay().minusSeconds(1).format(DateTimeFormats.STANDARD_DATE_TIME)
-        );
     }
 
     /** 区间内**已完成**（COMPLETED）的退货单；按完成日归属，与日报/统计口径一致。 */
@@ -500,15 +489,27 @@ public class ProfitReportController {
 
     private ProfitStatistics collectProfitStatistics(LocalDate startDate, LocalDate endDate, String categoryName) {
         ProfitStatistics statistics = new ProfitStatistics(startDate, endDate);
-        for (Transaction transaction : allTransactions) {
-            try {
-                LocalDate transactionDate = parseTransactionDate(transaction);
-                if (isWithinRange(transactionDate, startDate, endDate)) {
-                    accumulateTransactionProfit(statistics, transaction, transactionDate, categoryName);
-                }
-            } catch (Exception e) {
-                logger.warn("处理交易记录失败: {}", transaction.transactionId, e);
+        for (Map<String, Object> row : profitSalesRows) {
+            String name = (String) row.get("name");
+            int quantity = ((Number) row.get("quantity")).intValue();
+            BigDecimal amount = (BigDecimal) row.get("amount");
+            Product product = findProductByName(name);
+            String category = resolveCategory(product);
+            if (!matchesCategoryFilter(categoryName, category)) {
+                continue;
             }
+            double revenue = amount.doubleValue();
+            // 成本三层回退与 resolveUnitCost 同序：加权平均采购价 → products.cost → 售价×0.7。
+            // 组级没有"单价"，第三层用 0.7×amount——数学上等于逐行 Σ(0.7×price×qty)（TD-029 后续批次）
+            double cost;
+            if (productActualCostMap.containsKey(name)) {
+                cost = productActualCostMap.get(name) * quantity;
+            } else if (product != null && product.getCost().compareTo(BigDecimal.ZERO) > 0) {
+                cost = product.getCost().doubleValue() * quantity;
+            } else {
+                cost = Product.DEFAULT_COST_RATE.doubleValue() * revenue;
+            }
+            applyItemProfit(statistics, name, category, (String) row.get("dayKey"), revenue, cost, quantity);
         }
         // 退货要把销售额与成本一起冲回：只认 transactions.status=REFUNDED 的话，
         // 桌面退货（从不写该字段）会一直算作利润（审计 F4）
@@ -555,38 +556,8 @@ public class ProfitReportController {
         return order.returnDate != null ? order.returnDate.atZone(ZoneId.systemDefault()).toLocalDate() : null;
     }
 
-    private LocalDate parseTransactionDate(Transaction transaction) {
-        java.time.LocalDateTime ldt = java.time.LocalDateTime.parse(transaction.timestamp, com.cashier.util.DateTimeFormats.STANDARD_DATE_TIME);
-        return ldt.toLocalDate();
-    }
-
     private boolean isWithinRange(LocalDate date, LocalDate startDate, LocalDate endDate) {
         return !date.isBefore(startDate) && !date.isAfter(endDate);
-    }
-
-    private void accumulateTransactionProfit(
-            ProfitStatistics statistics,
-            Transaction transaction,
-            LocalDate transactionDate,
-            String categoryName) {
-
-        if (transaction.items == null) {
-            return;
-        }
-
-        // 已整单退款的交易不计利润/毛利（净额口径，与统计/日报/交班一致，见 TD-003）
-        if ("REFUNDED".equals(transaction.status)) {
-            return;
-        }
-
-        for (Product item : transaction.items) {
-            Product product = findProductByName(item.name);
-            String category = resolveCategory(product);
-            if (!matchesCategoryFilter(categoryName, category)) {
-                continue;
-            }
-            accumulateItemProfit(statistics, item, product, category, transactionDate.toString());
-        }
     }
 
     private String resolveCategory(Product product) {
@@ -597,19 +568,6 @@ public class ProfitReportController {
 
     private boolean matchesCategoryFilter(String categoryName, String category) {
         return categoryName == null || "全部分类".equals(categoryName) || categoryName.equals(category);
-    }
-
-    private void accumulateItemProfit(
-            ProfitStatistics statistics,
-            Product item,
-            Product product,
-            String category,
-            String dateStr) {
-
-        double cost = resolveUnitCost(item, product);
-        double revenue = item.getPrice().multiply(BigDecimal.valueOf(item.quantity)).doubleValue();
-        applyItemProfit(statistics, item.name, category, dateStr,
-            revenue, cost * item.quantity, item.quantity);
     }
 
     /**
@@ -641,10 +599,6 @@ public class ProfitReportController {
             dailyProfit.cost += itemCost;
             dailyProfit.profit += profit;
         }
-    }
-
-    private double resolveUnitCost(Product item, Product product) {
-        return resolveUnitCost(item.name, item.getPrice(), product);
     }
 
     private double resolveUnitCost(String itemName, BigDecimal fallbackPrice, Product product) {

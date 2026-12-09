@@ -3,7 +3,6 @@ package com.cashier.controller;
 import com.cashier.model.Product;
 import com.cashier.model.ReturnOrder;
 import com.cashier.model.ReturnOrderItem;
-import com.cashier.model.Transaction;
 import com.cashier.util.DatabaseTestBase;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -15,6 +14,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -28,7 +28,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code ProfitReportController} 原来只跳过 {@code REFUNDED} 的交易，于是卖出去又退回来的单子
  * 依旧计入利润（卖 100 成本 60 后退掉，利润仍显示 40）。</p>
  *
- * <p>控制器依赖 JavaFX 控件，无法在无头环境构造出可用实例；但聚合逻辑只读普通字段，
+ * <p>TD-029 后续批次起，销售侧输入是 SQL 聚合行（{@code profitSalesBetween} 的
+ * {dayKey, name, quantity, amount}），退货冲减路径不变。控制器依赖 JavaFX 控件，
+ * 无法在无头环境构造出可用实例；但聚合逻辑只读普通字段，
  * 因此用反射塞入数据后调用（仓库里已有同类反射式测试）。</p>
  */
 @DisplayName("利润报表退货冲减测试")
@@ -47,15 +49,14 @@ class ProfitReportControllerReturnDeductionTest extends DatabaseTestBase {
         return product;
     }
 
-    private static Transaction sale(Product product) {
-        Transaction transaction = new Transaction();
-        transaction.transactionId = "T-PROFIT-1";
-        transaction.timestamp = "2026-10-08 10:00:00";
-        transaction.totalAmount = new BigDecimal("100.00");
-        transaction.finalAmount = new BigDecimal("100.00");
-        transaction.status = "NORMAL";
-        transaction.items = new ArrayList<>(List.of(product));
-        return transaction;
+    /** 一笔"卖 1 件、金额 100"的销售聚合行（profitSalesBetween 的行形状）。 */
+    private static Map<String, Object> sale(Product product) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("dayKey", DAY.toString());
+        row.put("name", product.name);
+        row.put("quantity", 1);
+        row.put("amount", new BigDecimal("100.00"));
+        return row;
     }
 
     private static ReturnOrder completedReturn(LocalDate completedOn) {
@@ -83,9 +84,9 @@ class ProfitReportControllerReturnDeductionTest extends DatabaseTestBase {
         declared.set(target, value);
     }
 
-    private static Object collect(Object target, List<Transaction> transactions, List<ReturnOrder> returns,
+    private static Object collect(Object target, List<Map<String, Object>> salesRows, List<ReturnOrder> returns,
                                   Map<String, List<ReturnOrderItem>> itemsByOrder) throws Exception {
-        inject(target, "allTransactions", new ArrayList<>(transactions));
+        inject(target, "profitSalesRows", new ArrayList<>(salesRows));
         inject(target, "productNameMap", new HashMap<>(Map.of("利润测试商品", product())));
         inject(target, "productActualCostMap", new HashMap<String, Double>());
         inject(target, "periodReturns", new ArrayList<>(returns));

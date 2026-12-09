@@ -33,7 +33,7 @@
 | TD-026 | 建库/建表/迁移失败被 catch 吞掉（启动看似成功，随后页面全报 SQL 错） | 运维/可诊断性 | **已修复（2026-09）**：`initializeDatabase` 抛 `SQLException`，由静态块转成"初始化失败 + 排查指引"；门禁 + 变异 | 启动排障 |
 | TD-027 | `ProductDataImporter` 的 ZIP 分支必抛 `Stream closed`（已实测复现），`importFromGitHub` 零调用方 | 死代码/潜在缺陷 | **已关闭（2026-10，产品决定：删）**：删除 `importFromGitHub`/`downloadAndParseData`/`parseZipData`/`DATA_FILES`/GitHub URL 与随之无用的 import（782→595 行）；只保留在用的 `importFromCSV` | — |
 | TD-028 | Apache POI 5.2.5 受 CVE-2025-31672 影响（poi-ooxml < 5.4.0） | 依赖安全 | **已评估（2026-09）**：本仓库只用 POI **写** xlsx，全仓库没有解析外部 Office 文件的路径 → 该 CVE 不可达；升级到 ≥5.4.0 属加固，非必须 | 依赖升级窗口 |
-| TD-029 | 月报/任意区间报表用 `findByDateRange(start,end)` 全量 JOIN 物化到内存 | 性能 | **已修（2026-12，TD-029 收口）**：月报 `summarizeDailyBetween`；统计页与交班改 SQL 聚合（`revenueByMethodBetween`/`countAllBetween`/`productSalesBetween`/`categorySalesBetween`/`hourlySalesBetween`），不再物化逐笔明细；统计页趋势图对齐净额口径（日聚合−按退货完成日冲减，与月报一致）；**日报不动**（契约带 `transactions` 明细，窗口固定 1 天有界）；后续批次：`ProfitReportController:450`、`InventoryReportController:450`、`TransactionController:202/442`、`TransactionApiController:571`（todayStats）仍用无 limit 物化 | 大数据量门店 |
+| TD-029 | 月报/任意区间报表用 `findByDateRange(start,end)` 全量 JOIN 物化到内存 | 性能 | **已修（2026-12，TD-029 全部收口）**：月报/统计页/交班/利润报表/库存报表全部 SQL 聚合（`summarizeDailyBetween` + `revenueByMethodBetween`/`countAllBetween`/`productSalesBetween`/`categorySalesBetween`/`hourlySalesBetween`/`profitSalesBetween`/`salesTimelineBetween`），不再物化区间明细；统计页趋势图对齐净额口径；**日报不动**（契约带 `transactions` 明细，1 天有界）；**TransactionController 列表页不改**（需行对象，解法=分页功能，产品需求未排期；默认区间 30 天有门禁）；todayStats 有界剔除 | 大数据量门店 |
 | TD-030 | 首次登录改密对话框取消后，登录界面永久禁用（只能杀进程） | UI 缺陷 | **已修复（2026-09）**：改密对话框返回后，凡未真正切到主界面（取消/关窗/改密失败/无 application）一律 `setLoginState(false)`；1 项门禁 + 变异验证 | 强制改密 |
 | TD-031 | 网关下单在 FX 线程且 HttpClient 无任何超时 → 收银台可无限卡死 | 体验/健壮性 | **已修复（2026-09）**：两个渠道都加 `connectTimeout(5s)` + 请求 `timeout(15s)`；两个收银台的下单改走 `UIOptimizer.runInBackground`（异步窗口内置 `paymentInProgress` 防重复提交）；2 项门禁 + 变异验证 | 电子支付 |
 | TD-032 | FX 线程同步查库若干处（选品框逐字符搜索、每次购物车变更查促销、登录时同步启动两个服务） | 性能 | **已修（2026-10）**：三处都改掉——选品框（采购/盘点）加 300ms 防抖 + 后台查询；`selectBestPromotion` 走 30s TTL 缓存、写在 `PromotionDAO` 写入处失效（任何写路径都覆盖）；登录后三个常驻服务改由 daemon 线程启动（`startPostLoginServices`） | 界面流畅度 |
@@ -1642,14 +1642,30 @@ autocommit 连接；`insertWithConnection` 内部先插表头（提交），再�
   `categorizeShiftRevenue` 吃聚合行，退货冲减逻辑不变。
 - **日报不动**：响应契约带整日 `transactions` 明细（含 REFUNDED 供对账），物化不可避免，
   且窗口固定 1 天天然有界。
-- **后续批次（仍用无 limit 物化，本轮未动）**：`ProfitReportController:450`、
-  `InventoryReportController:450`、`TransactionController:202/442`（UI 列表，TD-006 口径）、
-  `TransactionApiController:571`（todayStats，窗口固定当天）。
+- **利润报表**（2026-12 后续批次修复）：`profitSalesBetween` 按（天 × 商品）GROUP BY
+  （`SUM(price*quantity)`），行数 = 天数 × 当天售出商品数；`collectProfitStatistics` 改吃聚合行，
+  成本三层回退保持同序（加权平均 → products.cost → 第三层改 `0.7×amount`，数学等价于逐行
+  `Σ price×0.7×qty`，绕开"同商品不同售价"的口径陷阱）；`productNameMap` 改由行内 DISTINCT name
+  经 `findByNames` 构建（`profitReportLoadsInboundItemsInBatch` 门禁钉住的批量路径不动）；
+  **退货冲减路径完全不动**（`deductCompletedReturns`/`loadReturnItems` 受退货单数约束），
+  `ProfitReportControllerReturnDeductionTest` 的 3 个断言逐字保留、注入改为聚合行。
+- **库存报表**（2026-12 后续批次修复）：交易侧只喂"销量 + 最后销售日"，改
+  `salesTimelineBetween`（`GROUP BY product_name` + `MAX(timestamp)`，**刻意不排 REFUNDED**——
+  TD-003 流转口径，与热销榜一致）；products 主查询（limit 5000）不动；`buildSalesStatsMap`
+  方法名保留（门禁钉字符串），改吃聚合行并在 worker 内 parse。
+- **TransactionController:202/442 不改代码（处置定稿）**：交易列表页强依赖行对象 items
+  （详情弹窗/退货对话框/导出都逐项展开），SQL 聚合不适用；真正解法是**分页功能**（产品需求，
+  未排期）。当前防线：默认区间 30 天（`PerformancePolicyTest` 钉 `LocalDate.now().minusDays(30)`）
+  + 禁 findAll。
+- **TransactionApiController:571 todayStats 剔除**：窗口固定当天完全有界，聚合化零收益。
 - 门禁同步：`PerformancePolicyTest.statisticsReportQueriesTransactionsByDateRange` 改钉
   `revenueByMethodBetween(`、`desktopTransactionViewsUseDateRangeOrAggregates` 的交班断言改钉
-  `revenueByMethodBetween(/countAllBetween(`；`FxThreadDbPolicyTest.endShiftSettlementRunsOffTheFxThread`
-  loader 断言改钉三个新调用。行为测试见 `TransactionDAOTest` 的 3 项区间聚合用例
-  （归一化合并/排除 REFUNDED/空串手机号不计会员、单价×数量口径、NULL 分类、小时分桶）。
+  `revenueByMethodBetween(/countAllBetween(`、利润断言改钉 `profitSalesBetween(`、
+  `inventoryReportQueriesTransactionsByDateRangeAndAggregatesSales` 改钉 `salesTimelineBetween(`；
+  `FxThreadDbPolicyTest.endShiftSettlementRunsOffTheFxThread` loader 断言改钉三个新调用、
+  `reportLoadersAreOnlyCalledAsBackgroundTask` 的 Inventory 行改钉 `salesTimelineBetween(`。
+  行为测试见 `TransactionDAOTest` 的 5 项区间聚合用例（归一化合并/排除 REFUNDED/空串手机号不计
+  会员、单价×数量口径、NULL 分类、小时分桶、按天×商品分组、销量时间线含 REFUNDED）。
 
 ### TD-030 改密对话框取消 → 登录界面永久禁用（优先） — **已修复，见下文专节**
 

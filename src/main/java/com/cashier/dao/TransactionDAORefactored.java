@@ -615,6 +615,89 @@ public class TransactionDAORefactored extends BaseDAO {
         return rows;
     }
 
+    /**
+     * 区间内**按（天 × 商品）聚合**的有效销售（TD-029 后续批次）：利润报表专用，
+     * 每行 `{dayKey, name, quantity, amount}`。
+     *
+     * <p>利润报表要"每日 × 每商品"的收入与数量（成本按商品解析），此前把区间内每笔交易连同明细
+     * 全量物化到内存再逐行累加；这里直接 GROUP BY 到 (天, 商品) 粒度，
+     * 行数 = 天数 × 当天售出商品数，与交易笔数解耦。已整单退款（REFUNDED）不计利润（TD-003）。</p>
+     *
+     * <p>金额口径 = {@code SUM(price * quantity)}（单价×数量，与统计页一致，不用 subtotal）。
+     * 可接受的边界差异（相对旧的逐行物化）：① {@code price} 为 NULL 的行在此被 SUM 静默跳过
+     * （列有 NOT NULL 约束，仅防御）；② 损坏时间戳原来 parse 失败跳过整笔，现在按字符串 BETWEEN
+     * 纳入、落在键形异常的分组里；③ SQL SUM(DECIMAL) 比逐行 double 累加更精确（差异 ≤1e-13，
+     * 展示层 {@code %.2f} 无差异）。</p>
+     */
+    public List<Map<String, Object>> profitSalesBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT LEFT(t.timestamp, 10) AS day_key, ti.product_name AS name, "
+            + "COALESCE(SUM(ti.quantity), 0) AS quantity, "
+            + "COALESCE(SUM(ti.price * ti.quantity), 0) AS amount "
+            + "FROM transaction_items ti "
+            + "JOIN transactions t ON ti.transaction_id = t.transaction_id "
+            + "WHERE ti.product_name IS NOT NULL "
+            + "AND t.timestamp BETWEEN ? AND ? "
+            + "AND COALESCE(t.status, 'NORMAL') <> 'REFUNDED' "
+            + "GROUP BY LEFT(t.timestamp, 10), ti.product_name ORDER BY day_key, name";
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, startDateTime);
+            pstmt.setString(2, endDateTime);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("dayKey", rs.getString("day_key"));
+                    row.put("name", rs.getString("name"));
+                    row.put("quantity", rs.getInt("quantity"));
+                    row.put("amount", rs.getBigDecimal("amount"));
+                    rows.add(row);
+                }
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * 区间内**按商品聚合的销量与最后销售日**（TD-029 后续批次）：库存报表的周转/滞销输入，
+     * 每行 `{name, quantity, lastSaleAt}`。
+     *
+     * <p>**刻意不排除已整单退款（REFUNDED）交易**：库存报表的销量/周转/库龄属"卖出去多少"的
+     * 流转口径（TD-003 有意保留，与热销榜 {@link #getTopProducts(int)} 一致），
+     * 与营收类聚合（净额口径）刻意不同。</p>
+     *
+     * <p>{@code lastSaleAt} 用 {@code MAX(timestamp)}：{@code timestamp} 是统一格式的
+     * VARCHAR（{@code yyyy-MM-dd HH:mm:ss}），字符串序 = 时间序，与原先"逐行 parse 后比 isAfter"
+     * 等价。</p>
+     */
+    public List<Map<String, Object>> salesTimelineBetween(String startDateTime, String endDateTime)
+            throws SQLException {
+        String sql = "SELECT ti.product_name AS name, COALESCE(SUM(ti.quantity), 0) AS quantity, "
+            + "MAX(t.timestamp) AS last_sale "
+            + "FROM transaction_items ti "
+            + "JOIN transactions t ON ti.transaction_id = t.transaction_id "
+            + "WHERE ti.product_name IS NOT NULL "
+            + "AND t.timestamp BETWEEN ? AND ? "
+            + "GROUP BY ti.product_name ORDER BY quantity DESC";
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+            pstmt.setString(1, startDateTime);
+            pstmt.setString(2, endDateTime);
+            try (ResultSet rs = pstmt.executeQuery()) {
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("name", rs.getString("name"));
+                    row.put("quantity", rs.getInt("quantity"));
+                    row.put("lastSaleAt", rs.getString("last_sale"));
+                    rows.add(row);
+                }
+            }
+        }
+        return rows;
+    }
+
     /** 商品/分类聚合共用的行装配（键名不同，结构一致）。 */
     private List<Map<String, Object>> executeSalesRowsQuery(String sql, String startDateTime, String endDateTime,
                                                             String labelKey, String quantityKey, String amountKey)
